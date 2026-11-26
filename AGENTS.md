@@ -92,7 +92,7 @@ must be added to the build step's project list. Set `OCTO_DEH_TEST_LOG=/path/fil
 
 - **This repository is public.** No work item ids, internal hostnames, environment, customer or tenant names, or
   secrets in docs and in new or changed code comments and test names; remove an existing one when you touch its line
-  (77 lines with an `AB#` id remain under `src/`, `tests/` and `samples/`).
+  (76 lines with an `AB#` id remain under `src/`, `tests/` and `samples/`).
 - **A queue or exchange that exists on a broker keeps its name and arguments; new behaviour gets a new name.**
   RabbitMQ refuses to redeclare a queue or exchange with other arguments (PRECONDITION_FAILED) and closes an exclusive
   queue to every other connection (RESOURCE_LOCKED), so during a rolling update an old and a new replica fail on each

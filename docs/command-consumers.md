@@ -83,8 +83,11 @@ bus observers with `AddBusObserver`. Dynamic registrations (`RegisterCommandCons
 4. Commands that were ready in the old (non-durable) queue when its last replica stops are lost with that queue, exactly as
    at every restart of the former single consumer; commands already delivered to the old replica are completed before it
    stops. Keep the termination grace period of the old pods and scale one replica at a time to keep the window small.
-5. Rollback: stop the migrated replicas first, then start the old version (otherwise commands are processed twice until the
-   next classic probe of the bridge, see the back-off above).
+5. Rollback: first move every sender that already uses `CommandSendOptions` back to the classic address (`AddCommandClient`
+   or `GetCommandResponseAsync(..., timeout)`); the old consumer does not bind `::send`, so such senders would have no bound
+   queue (`CommandNotRoutableException` with `Mandatory`, silently dropped without it). The migrated consumer keeps serving the
+   classic address through the bridge meanwhile. Then stop the migrated replicas, then start the old version (otherwise commands
+   are processed twice until the next classic probe of the bridge, see the back-off above).
 6. After every service of the fleet runs the migrated version, senders MAY move to `CommandSendOptions` (mandatory send,
    `CommandNotRoutableException`); the classic address stays served by the bridge until the last classic sender is gone.
 

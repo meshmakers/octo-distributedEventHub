@@ -40,5 +40,7 @@ where `RemoveRecurringJobsByScheduleGroup` never reaches them (doubled cron tick
 `LegacyHangfireSchedulerBindingRemover` (bus observer, `PreStart`) unbinds this instance's
 `{prefix}-MassTransit.Scheduling:*` exchanges from the legacy `hangfire` exchange — other instances'
 bindings stay, so a not yet updated instance keeps working. Jobs that already landed in a foreign
-Hangfire database are not moved; remove them there by hand. Tests:
+Hangfire database are not moved; remove them there by hand. The cleanup is best effort: if the broker call fails, startup continues
+with a warning and a failure partway through leaves the later bindings in place, so schedules of this instance still reach the
+legacy queue. Check the broker for `{prefix}-MassTransit.Scheduling:*` bindings to `hangfire` and remove them by hand. Tests:
 `UnitTests/Configuration/HangfireSchedulerTopologyTests`, `IntegrationTests/Messaging/HangfireSchedulerIsolationTests`.
