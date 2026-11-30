@@ -41,7 +41,7 @@ await eventHub.SendAsync(new Uri("queue:data-processor"), processEvent);
 Runtime registrations (`IEventHubControl.RegisterRoutedEventConsumer`) accept `RoutedEventConsumerOptions`
 for prefetch, concurrency and coalescing of a backlog. `RoutedEventConsumerOptions.LatestOnly` handles one
 message at a time and, of the messages that piled up while nobody consumed, only the newest — without any
-queue argument, so it works on existing durable queues (AB#5709, see `docs/DEVELOPER.md`).
+queue argument, so it works on existing durable queues (see `docs/DEVELOPER.md`).
 
 ### 3. CommandClient (Request/Response)
 **Implementation:** `CommandClient<TRequest>` & `RoutedCommandClient<TRequest>`
@@ -74,10 +74,10 @@ command, register it with `new CommandConsumerOptions { MigratesLegacyCommand = 
 (exclusive) and new (shared) replicas can run side by side during a rolling update, and the new replicas take over when the
 last old one is gone. See `docs/DEVELOPER.md` -> "Migrating exclusive command queues" for the rollout order.
 Any number of commands per service can be migrated; each gets its own legacy bridge (event hub 3.5.64 and older served only
-the first migrated command of a process, AB#8368).
+the first migrated command of a process).
 A consumer that must stay exclusive (exactly one instance owns the address) declares it with
 `CommandConsumerOptions.ExclusiveByDesign("<reason>")`: same exclusive topology, no deprecation warning; an empty reason is
-rejected (`docs/DEVELOPER.md` -> "Exclusive by design (AB#8363)").
+rejected (`docs/DEVELOPER.md` -> "Exclusive by design").
 
 ### 4. MongoDB File Caching
 **Implementation:** `DistributedCacheService`
