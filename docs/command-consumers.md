@@ -85,7 +85,8 @@ bus observers with `AddBusObserver`. Dynamic registrations (`RegisterCommandCons
    stops. Keep the termination grace period of the old pods and scale one replica at a time to keep the window small.
 5. Rollback: first move every sender that already uses `CommandSendOptions` back to the classic address (`AddCommandClient`
    or `GetCommandResponseAsync(..., timeout)`); the old consumer does not bind `::send`, so such senders would have no bound
-   queue (`CommandNotRoutableException` with `Mandatory`, silently dropped without it). The migrated consumer keeps serving the
+   queue (`CommandNotRoutableException` with `Mandatory`; without it the broker drops the message and the caller gets
+   `DistributionTimeoutException` after the timeout). The migrated consumer keeps serving the
    classic address through the bridge meanwhile. Then stop the migrated replicas, then start the old version (otherwise commands
    are processed twice until the next classic probe of the bridge, see the back-off above).
 6. After every service of the fleet runs the migrated version, senders MAY move to `CommandSendOptions` (mandatory send,
