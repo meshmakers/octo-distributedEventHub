@@ -107,6 +107,41 @@ public class EndpointRecoveryTests : IAsyncLifetime
         _received.Count("tick", "queued").Should().Be(1);
     }
 
+    /// <summary>The broker is reachable but refuses the login: MassTransit gives up, the library has to recover.</summary>
+    [Fact]
+    public async Task RefusedLogin_EveryEndpointReceivesAgainInTheSameProcess()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+
+        await _broker.RefuseVictimLoginsAsync();
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("ReceiveTransport Cannot Retry") >= 4, Patience);
+        await SendTickAsync("queued");
+        await _broker.AcceptVictimLoginsAsync();
+
+        await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        await AssertEverythingArrivesOnceAsync("after");
+        _received.Count("tick", "queued").Should().Be(1, "a tick sent during the outage waits in the durable queue");
+    }
+
+    /// <summary>The broker only goes away and comes back: MassTransit reconnects, no endpoint gives up.</summary>
+    [Fact]
+    public async Task BrokerStoppedAndStarted_EveryEndpointReceivesAgainAndNoneGaveUp()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+
+        await _broker.StopBrokerAsync();
+        await WaitUntilAllEndpointsAsync(healthy: false, _victim, _peer);
+        await _broker.StartBrokerAsync();
+
+        await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        await AssertEverythingArrivesOnceAsync("after");
+        _victimLog.Count("ReceiveTransport Cannot Retry").Should().Be(0, "an unreachable broker is retried for ever");
+    }
+
+    private static Task WaitUntilAllEndpointsAsync(bool healthy, params ServiceProvider[] processes) =>
+        TestHelpers.WaitForCondition(() => processes.All(process => process.GetRequiredService<IBusControl>()
+            .CheckHealth().Endpoints.Values.All(e => e.Status == BusHealthStatus.Healthy == healthy)), Patience);
+
     private async Task SendTickAsync(string id) => await await _peer.GetRequiredService<IDistributionEventHubService>()
         .SendAsync(new Uri($"queue:{TickQueue}"), new RecoveryTick { Id = id }, TestContext.Current.CancellationToken);
 
