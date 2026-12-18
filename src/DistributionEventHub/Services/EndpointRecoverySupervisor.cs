@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Microsoft.Extensions.Logging;
@@ -27,6 +28,10 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
 
     private readonly Lock _lock = new();
     private readonly Dictionary<IReceiveEndpoint, FaultedEndpoint> _faulted = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Endpoints removed on purpose. Weak, so that it keeps none of them alive.</summary>
+    private readonly ConditionalWeakTable<IReceiveEndpoint, object?> _removed = [];
+
     private readonly ILogger _logger;
     private readonly Func<CancellationToken, Task> _checkLogin;
     private readonly TimeProvider _time;
@@ -153,7 +158,8 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         string name;
         lock (_lock)
         {
-            if (_stopping)
+            // The stop of a removed endpoint can still report a login that was under way.
+            if (_stopping || _removed.TryGetValue(faulted.ReceiveEndpoint, out _))
             {
                 return Task.CompletedTask;
             }
@@ -191,6 +197,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         FaultedEndpoint? endpoint;
         lock (_lock)
         {
+            _removed.AddOrUpdate(receiveEndpoint, null);
             if (!_faulted.Remove(receiveEndpoint, out endpoint))
             {
                 return;
@@ -299,8 +306,10 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
             await _checkLogin(cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception e)
         {
+            // The client wraps a canceled login in an exception of its own; it must not reach the stop of the bus.
+            cancellationToken.ThrowIfCancellationRequested();
             _logger.LogWarning("Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}",
                 FaultedEndpoints.Count, e.GetBaseException().Message);
             return false;
@@ -350,6 +359,10 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
                 handle = endpoint.Endpoint.Start(CancellationToken.None);
             }
 
+            // Observed also when the wait below is canceled and the start fails afterwards.
+            _ = handle.Ready.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             await handle.Ready.WaitAsync(cancellation.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)

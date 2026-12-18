@@ -168,6 +168,52 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
         _sut.FaultedEndpoints.Should().BeEmpty();
     }
 
+    /// <summary>The RabbitMQ client wraps a canceled login: it must neither break the bus stop nor the next start.</summary>
+    [Fact]
+    public async Task BusStopsDuringTheLoginCheck_TheStopSucceedsAndTheNextStartIsSupervised()
+    {
+        var checks = 0;
+        using var sut = new EndpointRecoverySupervisor(_log, async cancellationToken =>
+        {
+            if (Interlocked.Increment(ref checks) > 1)
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            catch (OperationCanceledException e)
+            {
+                throw new BrokerUnreachableException(e);
+            }
+        }, _time);
+        await StartBusAsync(sut);
+        await new FakeEndpoint(sut, "first").FaultAsync(RefusedLogin());
+        await AdvanceUntilAsync(() => Volatile.Read(ref checks) == 1);
+
+        await sut.PreStop(Mock.Of<IBus>()).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        await StartBusAsync(sut);
+        var endpoint = new FakeEndpoint(sut, "second");
+        await endpoint.FaultAsync(RefusedLogin());
+        await AdvanceUntilAsync(() => endpoint.Starts == 1);
+    }
+
+    /// <summary>The stop of a removed endpoint can still report a refused login that was under way.</summary>
+    [Fact]
+    public async Task FaultAfterTheRemoval_IsIgnored()
+    {
+        await StartBusAsync();
+        var endpoint = new FakeEndpoint(_sut, "queue");
+
+        await _sut.ForgetAsync(endpoint.Endpoint, TestContext.Current.CancellationToken);
+        await endpoint.FaultAsync(RefusedLogin());
+
+        _sut.FaultedEndpoints.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task HealthCheck_NamesTheFaultedEndpointsAndStaysDegraded()
     {
@@ -260,10 +306,12 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
     private static RabbitMqConnectionException RefusedLogin() => new("refused",
         new BrokerUnreachableException(new AuthenticationFailureException("ACCESS_REFUSED")));
 
-    private async Task StartBusAsync()
+    private Task StartBusAsync() => StartBusAsync(_sut);
+
+    private static async Task StartBusAsync(EndpointRecoverySupervisor sut)
     {
-        await _sut.PreStart(Mock.Of<IBus>());
-        await _sut.PostStart(Mock.Of<IBus>(), Task.FromResult(Mock.Of<BusReady>()));
+        await sut.PreStart(Mock.Of<IBus>());
+        await sut.PostStart(Mock.Of<IBus>(), Task.FromResult(Mock.Of<BusReady>()));
     }
 
     /// <summary>Moves the fake clock second by second; the real-time limit is only a guard against a hang.</summary>
