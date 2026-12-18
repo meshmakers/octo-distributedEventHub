@@ -113,7 +113,7 @@ public class LegacyCommandMigrationUnitTests
                 new CommandConsumerOptions { MigratesLegacyCommand = true });
         });
 
-        var observer = services.Should().ContainSingle(d => d.ServiceType == typeof(IBusObserver)).Subject;
+        var observer = services.Should().ContainSingle(d => d.IsFeatureBusObserver()).Subject;
         using var provider = services.BuildServiceProvider();
         var bridgeObserver = observer.ImplementationFactory!(provider).Should()
             .BeOfType<LegacyCommandBridgeObserver>().Subject;
@@ -135,7 +135,7 @@ public class LegacyCommandMigrationUnitTests
                 CommandConsumerOptions.ExclusiveByDesign("needs one consumer at a time"));
         });
 
-        var observer = services.Should().ContainSingle(d => d.ServiceType == typeof(IBusObserver)).Subject;
+        var observer = services.Should().ContainSingle(d => d.IsFeatureBusObserver()).Subject;
         using var provider = services.BuildServiceProvider();
         observer.ImplementationFactory!(provider).Should().BeOfType<LegacyCommandBridgeObserver>()
             .Which.BridgeCount.Should().Be(1, "only MigratesLegacyCommand gets a bridge");

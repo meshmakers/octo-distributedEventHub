@@ -11,7 +11,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// </summary>
 internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress serviceAddress,
     ILogger<EventHubControl> logger, IOptions<RabbitMqTransportOptions> transportOptions,
-    ILoggerFactory loggerFactory) : IEventHubControl
+    ILoggerFactory loggerFactory, EndpointRecoverySupervisor? recovery = null) : IEventHubControl
 {
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -37,7 +37,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                 });
             });
 
-        return new EndpointHandle(handle);
+        return new EndpointHandle(handle, null, recovery);
     }
     
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(string destinationAddress,
@@ -87,7 +87,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                 });
             });
 
-        return new EndpointHandle(handle);
+        return new EndpointHandle(handle, null, recovery);
     }
 
     /// <summary>
@@ -122,7 +122,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                 });
             });
     
-        return new EndpointHandle(handle);
+        return new EndpointHandle(handle, null, recovery);
     }
     
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(string exchangeName, string routingKey,
@@ -164,7 +164,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                 });
             });
 
-        return new EndpointHandle(handle);
+        return new EndpointHandle(handle, null, recovery);
     }
 
     public EndpointHandle RegisterCommandConsumer<TMessage>(string commandName, ExecuteCommandHandler<TMessage> handler)
@@ -179,7 +179,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                 e.Handler<TMessage>(CreateCommandHandler(handler));
             });
 
-        return new EndpointHandle(handle);
+        return new EndpointHandle(handle, null, recovery);
     }
 
     /// <summary>
@@ -234,7 +234,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                     options.SuppressFaults));
             });
 
-        return new EndpointHandle(handle);
+        return new EndpointHandle(handle, null, recovery);
     }
 
     public EndpointHandle RegisterCommandConsumer<TMessage>(string commandName, ExecuteCommandHandler<TMessage> handler,
@@ -297,7 +297,7 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
             });
 
         bridge?.Start();
-        return new EndpointHandle(handle, bridge);
+        return new EndpointHandle(handle, bridge, recovery);
     }
 
     private MessageHandler<TMessage> CreateDeliveredCommandHandler<TMessage>(string queueName,

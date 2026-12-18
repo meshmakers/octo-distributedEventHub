@@ -7,6 +7,7 @@ using Meshmakers.Octo.Common.DistributionEventHub.Sagas;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas.Defaults;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 
 // ReSharper disable once CheckNamespace
@@ -88,6 +89,13 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IBroadcastServiceAddress>(_ =>
             new BroadcastServiceAddress(configuration.UniqueServiceAddress, configuration.InstancePrefix));
         services.AddTransient<IEventHubControl, EventHubControl>();
+
+        // Receive endpoints that MassTransit gave up are restarted in the process. The health check has no "ready"
+        // tag and reports Degraded: a broker outage must not make a service unready or restart it.
+        services.TryAddSingleton<EndpointRecoverySupervisor>();
+        services.AddBusObserver(sp => sp.GetRequiredService<EndpointRecoverySupervisor>());
+        services.AddHealthChecks().AddCheck<EndpointRecoveryHealthCheck>(EndpointRecoveryHealthCheck.Name,
+            HealthStatus.Degraded, ["eventhub"]);
 
 
         services.AddMassTransit();
