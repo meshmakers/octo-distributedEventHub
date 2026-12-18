@@ -25,7 +25,8 @@ We are staying on v8 and monitoring the development of **OpenTransit** as a pote
 3. [File Caching with MongoDB](#file-caching-with-mongodb)
 4. [Message Scheduling](#message-scheduling)
 5. [Exception Handling](#exception-handling)
-6. [Configuration Options](#configuration-options)
+6. [Recovery after a broker outage](#recovery-after-a-broker-outage)
+7. [Configuration Options](#configuration-options)
 
 ---
 
@@ -893,6 +894,45 @@ public async Task<GetUserResponse?> GetUserSafe(string userId)
     }
 }
 ```
+
+---
+
+## Recovery after a broker outage
+
+MassTransit retries an **unreachable** broker for ever. When the broker is reachable but **refuses the login**
+(`ACCESS_REFUSED`), MassTransit 8.5.x ends the receive loop of the endpoint for good and logs
+`ReceiveTransport Cannot Retry`. A failing broker refuses valid logins too, for example when its user store is broken.
+
+`EndpointRecoverySupervisor` restarts such endpoints inside the process. It is always on and needs no code or
+configuration in the consuming service:
+
+- It covers the endpoints configured at start, the ones registered later through `IEventHubControl` and the reply
+  endpoint of the command clients. The endpoints keep their consumers.
+- While endpoints are given up it checks the login with **one** connection per round, whatever the number of endpoints.
+  The pause grows from 5 to 60 seconds (shortened by up to a quarter at random); there is no last attempt. Only when the
+  login works are the endpoints stopped and started. Wrong credentials therefore cost about one login per minute.
+- It starts nothing once the bus stops or the `EndpointHandle` of the endpoint is disposed.
+- It supervises a **started** bus. When `IEventHubControl.StartAsync` itself fails, the caller gets the exception and owns
+  the next attempt. `EndpointHandle.WaitUntilReadyAsync` also still throws when the first login of a new endpoint is
+  refused; the endpoint recovers later if the handle is kept.
+- It never restarts the process.
+
+Messages: a durable queue keeps what was sent during the outage. Commands to a temporary (exclusive) queue fail or time
+out for their sender, and broadcasts sent during the outage are lost, as with every lost connection.
+
+| Signal | Value |
+|---|---|
+| Log, Error, once per outage and endpoint | `Receive endpoint faulted: {EndpointName} ({Reason})` |
+| Log, Information | `Receive endpoint recovered: {EndpointName} after {Duration}` |
+| Log, Warning, once per round | `Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}` |
+| Meter | `Meshmakers.Octo.DistributionEventHub`; exported only if the process adds it to its meter provider |
+| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery |
+| Counters | `octo.eventhub.endpoint.faults`, `octo.eventhub.endpoint.recoveries` |
+| Health check | `EventHubEndpoints`: Degraded, names the faulted endpoints; tag `eventhub`, not `ready` |
+
+The metrics have the label `endpoint`: the queue name without its random part (`*`), and `bus` for the reply endpoint.
+Alerts match the log texts and metric names: do not change them without the alerts. The health check stays Degraded and
+without the `ready` tag on purpose: a broker outage must not take a service out of the load balancer or restart it.
 
 ---
 

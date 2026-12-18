@@ -34,6 +34,9 @@ developer's local broker.
 - `Messaging/` covers broadcast, routed and topic events, the command client and its delivery and send options, the
   legacy command bridge and the classic-to-shared queue migration, instance isolation (two instances on one broker, also
   for the scheduler queue) and the restricted adapter user.
+- `Messaging/EndpointRecoveryTests.cs` breaks its broker, so every test starts a container of its own
+  (`Fixtures/ThrowawayRabbitMq.cs`). Stopping the broker does **not** make an endpoint give up; changing the user's
+  password and closing the connections does. Its users are its own, so `OCTO_DEH_IT_AS_ADAPTER` does not apply.
 - With `OCTO_DEH_IT_AS_ADAPTER=1` the whole suite connects as the restricted adapter user instead of `guest`; every test
   that uses no `octo::method::` name must still pass. Run it once for a new endpoint, binding or publish
   (`AGENTS.md`, `docs/command-endpoints.md`).

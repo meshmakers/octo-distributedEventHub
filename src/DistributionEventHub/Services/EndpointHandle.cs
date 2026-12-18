@@ -12,6 +12,7 @@ public class EndpointHandle : IAsyncDisposable
 
     private readonly HostReceiveEndpointHandle _handle;
     private readonly IAsyncDisposable? _companion;
+    private readonly EndpointRecoverySupervisor? _recovery;
 
     /// <summary>
     ///     Wraps a MassTransit endpoint handle.
@@ -25,8 +26,13 @@ public class EndpointHandle : IAsyncDisposable
     ///     Wraps a MassTransit endpoint handle together with a helper that lives as long as the endpoint
     ///     (the legacy command bridge of a migrated command, AB#6909).
     /// </summary>
-    internal EndpointHandle(HostReceiveEndpointHandle handle, IAsyncDisposable? companion)
+    /// <param name="handle">Handle to the endpoint</param>
+    /// <param name="companion">Disposed with the endpoint</param>
+    /// <param name="recovery">Told about the removal, so that it does not start the endpoint again</param>
+    internal EndpointHandle(HostReceiveEndpointHandle handle, IAsyncDisposable? companion,
+        EndpointRecoverySupervisor? recovery = null)
     {
+        _recovery = recovery;
         _handle = handle;
         _companion = companion;
     }
@@ -47,6 +53,7 @@ public class EndpointHandle : IAsyncDisposable
         using var cts = new CancellationTokenSource(StopTimeout);
         try
         {
+            await ForgetRecoveryAsync(cts.Token).ConfigureAwait(false);
             await _handle.StopAsync(cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -60,6 +67,23 @@ public class EndpointHandle : IAsyncDisposable
             {
                 await _companion.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    private async Task ForgetRecoveryAsync(CancellationToken cancellationToken)
+    {
+        if (_recovery == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _recovery.ForgetAsync(_handle.ReceiveEndpoint, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Its stop still waits for a consumer. It starts nothing any more; the endpoint is removed all the same.
         }
     }
 }

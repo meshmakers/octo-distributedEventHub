@@ -7,6 +7,7 @@ using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -32,6 +33,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
     private ThrowawayRabbitMq _broker = null!;
     private ServiceProvider _victim = null!;
     private ServiceProvider _peer = null!;
+    private EndpointHandle _ticks = null!;
 
     public async ValueTask InitializeAsync()
     {
@@ -44,7 +46,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
         _victim.GetRequiredService<IBusControl>().ConnectReceiveEndpointObserver(_gaveUp);
         var control = _victim.GetRequiredService<IEventHubControl>();
-        var ticks = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
+        _ticks = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
         {
             _received.Add("tick", tick.Id);
             return Task.CompletedTask;
@@ -54,7 +56,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
             _received.Add("command", command.Id);
             return respond(new RecoveryReply { Id = command.Id });
         });
-        await ticks.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+        await _ticks.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
         await commands.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
     }
 
@@ -83,28 +85,6 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await _broker.DisposeAsync();
     }
 
-    /// <summary>MassTransit alone: Stop and Start of the same endpoint bring it back with its consumers, once.</summary>
-    [Fact]
-    public async Task Spike_StopAndStart_RevivesEveryKindOfEndpoint()
-    {
-        await AssertEverythingArrivesOnceAsync("before");
-
-        await _broker.RefuseVictimLoginsAsync();
-        await WaitUntilEveryEndpointGaveUpAsync();
-        await SendTickAsync("queued");
-        await _broker.AcceptVictimLoginsAsync();
-
-        await Task.WhenAll(_gaveUp.Endpoints.Values.Select(async endpoint =>
-        {
-            await endpoint.Stop(TestContext.Current.CancellationToken);
-            await endpoint.Start(CancellationToken.None).Ready.WaitAsync(Patience, TestContext.Current.CancellationToken);
-        }));
-
-        await TestHelpers.WaitForCondition(() => _received.Count("tick", "queued") > 0, Patience);
-        await AssertEverythingArrivesOnceAsync("after");
-        _received.Count("tick", "queued").Should().Be(1);
-    }
-
     /// <summary>The broker is reachable but refuses the login: MassTransit gives up, the library has to recover.</summary>
     [Fact]
     public async Task RefusedLogin_EveryEndpointReceivesAgainInTheSameProcess()
@@ -113,12 +93,47 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
         await _broker.RefuseVictimLoginsAsync();
         await WaitUntilEveryEndpointGaveUpAsync();
+        var refusedBefore = await _broker.CountRefusedLoginsAsync();
         await SendTickAsync("queued");
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Broker login still fails") >= 2, Patience);
+        (await _broker.CountRefusedLoginsAsync() - refusedBefore).Should().BeLessThanOrEqualTo(3,
+            "a round costs one login, whatever the number of endpoints");
+        var faulted = await CheckVictimHealthAsync();
+        faulted.Status.Should().Be(HealthStatus.Degraded);
+        faulted.Description.Should().Contain(TickQueue).And.Contain(VictimCommand);
         await _broker.AcceptVictimLoginsAsync();
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         await AssertEverythingArrivesOnceAsync("after");
+        _victimLog.Count("Receive endpoint faulted: ").Should().Be(4, "one Error per endpoint and outage");
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(4);
+        (await CheckVictimHealthAsync()).Status.Should().Be(HealthStatus.Healthy);
         _received.Count("tick", "queued").Should().Be(1, "a tick sent during the outage waits in the durable queue");
+    }
+
+    /// <summary>An endpoint removed during the outage stays removed; the others recover.</summary>
+    [Fact]
+    public async Task EndpointRemovedDuringTheOutage_IsNotStartedAgain()
+    {
+        await _broker.RefuseVictimLoginsAsync();
+        await WaitUntilEveryEndpointGaveUpAsync();
+        await _ticks.DisposeAsync();
+        await SendTickAsync("removed");
+        await _broker.AcceptVictimLoginsAsync();
+
+        await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        (await RequestAsync(_peer, VictimCommand, "after")).Id.Should().Be("after");
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(3);
+        _received.Count("tick", "removed").Should().Be(0);
+
+        // The message is still in the durable queue: a new registration under the same name gets it, so nobody else did.
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _victim.GetRequiredService<IEventHubControl>().RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
+        {
+            received.TrySetResult(tick.Id);
+            return Task.CompletedTask;
+        });
+        (await received.Task.WaitAsync(Patience, TestContext.Current.CancellationToken)).Should().Be("removed");
     }
 
     /// <summary>The broker only goes away and comes back: MassTransit reconnects, no endpoint gives up.</summary>
@@ -134,6 +149,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         await AssertEverythingArrivesOnceAsync("after");
         _gaveUp.Endpoints.Should().BeEmpty("an unreachable broker is retried for ever");
+        _victimLog.Count("Receive endpoint faulted: ").Should().Be(0);
     }
 
     /// <summary>
@@ -156,6 +172,13 @@ public class EndpointRecoveryTests : IAsyncLifetime
     private static Task WaitUntilAllEndpointsAsync(bool healthy, params ServiceProvider[] processes) =>
         TestHelpers.WaitForCondition(() => processes.All(process => process.GetRequiredService<IBusControl>()
             .CheckHealth().Endpoints.Values.All(e => e.Status == BusHealthStatus.Healthy == healthy)), Patience);
+
+    private async Task<HealthReportEntry> CheckVictimHealthAsync()
+    {
+        var report = await _victim.GetRequiredService<HealthCheckService>()
+            .CheckHealthAsync(r => r.Name == "EventHubEndpoints", TestContext.Current.CancellationToken);
+        return report.Entries.Single().Value;
+    }
 
     private async Task SendTickAsync(string id) => await await _peer.GetRequiredService<IDistributionEventHubService>()
         .SendAsync(new Uri($"queue:{TickQueue}"), new RecoveryTick { Id = id }, TestContext.Current.CancellationToken);
