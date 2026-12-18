@@ -41,7 +41,7 @@ public class HangfireSchedulerTopologyTests
         // the descriptor is enough to prove the remover is wired, and resolving it proves its factory.
         var services = BuildServices("dev", setPrefixInCode: null);
         var descriptor = services.Should().ContainSingle(d =>
-            d.ServiceType == typeof(IBusObserver) && d.ImplementationFactory != null).Subject;
+            d.IsFeatureBusObserver() && d.ImplementationFactory != null).Subject;
 
         using var provider = services.BuildServiceProvider();
         descriptor.ImplementationFactory!(provider).Should().BeOfType<LegacyHangfireSchedulerBindingRemover>();

@@ -187,12 +187,12 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
     }
 
     [Fact]
-    public void Registration_HasNoReadyTag()
+    public async Task Registration_HasNoReadyTag()
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDistributionEventHub(c => c.UniqueServiceAddress = "svc");
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
 
         var registration = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<HealthCheckServiceOptions>>()
             .Value.Registrations.Single(r => r.Name == EndpointRecoveryHealthCheck.Name);

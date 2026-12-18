@@ -104,7 +104,7 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     {
         var services = AddConsumer(CommandConsumerOptions.ExclusiveByDesign(Reason));
 
-        services.Should().NotContain(d => d.ServiceType == typeof(IBusObserver),
+        services.Should().NotContain(d => d.IsFeatureBusObserver(),
             "neither the deprecation notice nor the legacy bridge applies to an exclusive-by-design consumer");
         services.Should().NotContain(d =>
             d.ServiceType == typeof(IConsumerDefinition<DistributedConsumer<NoopConsumer, string>>));
@@ -115,7 +115,7 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     {
         var services = AddConsumer(null);
 
-        services.Should().ContainSingle(d => d.ServiceType == typeof(IBusObserver));
+        services.Should().ContainSingle(d => d.IsFeatureBusObserver());
     }
 
     [Fact]
