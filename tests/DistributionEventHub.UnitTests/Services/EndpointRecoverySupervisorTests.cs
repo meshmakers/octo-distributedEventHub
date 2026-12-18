@@ -127,8 +127,7 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
         await StartBusAsync();
         var endpoint = new FakeEndpoint(_sut, "queue");
 
-        await endpoint.FaultAsync(new RabbitMqConnectionException("down",
-            new BrokerUnreachableException(new ConnectFailureException("refused", new IOException()))));
+        await endpoint.FaultAsync(Unreachable());
 
         _sut.FaultedEndpoints.Should().BeEmpty();
         _log.Count(LogLevel.Error, "").Should().Be(0);
@@ -146,9 +145,91 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
         waiting.StopGate.SetResult();
         await stop.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
         await waiting.FaultAsync(RefusedLogin());
+        for (var second = 0; second < 120; second++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+        }
 
         waiting.Starts.Should().Be(0);
-        _sut.FaultedEndpoints.Should().BeEmpty();
+        _logins.Should().HaveCount(1, "a stopped bus does not ask the broker");
+    }
+
+    /// <summary>
+    ///     MassTransit skips a faulted endpoint when the bus is started again, so the start succeeds without it.
+    /// </summary>
+    [Fact]
+    public async Task StartIsRefused_TheNextStartRestartsTheEndpointsThatGaveUp()
+    {
+        var early = new FakeEndpoint(_sut, "registered-before-the-start");
+        var configured = new FakeEndpoint(_sut, "configured");
+        await early.FaultAsync(RefusedLogin());
+        await _sut.PreStart(Mock.Of<IBus>());
+        await configured.FaultAsync(RefusedLogin());
+        await _sut.PreStop(Mock.Of<IBus>());
+        var late = new FakeEndpoint(_sut, "registered-between-the-starts");
+        await late.FaultAsync(RefusedLogin());
+        _sut.FaultedEndpoints.Should().HaveCount(3);
+
+        await StartBusAsync();
+
+        await AdvanceUntilAsync(() => _sut.FaultedEndpoints.Count == 0);
+        new[] { early, configured, late }.Should().OnlyContain(e => e.Starts == 1);
+    }
+
+    [Fact]
+    public async Task BusStopsAndStartsDuringTheOutage_TheEndpointIsRestarted()
+    {
+        _loginRefused = true;
+        await StartBusAsync();
+        var endpoint = new FakeEndpoint(_sut, "queue");
+        await endpoint.FaultAsync(RefusedLogin());
+        await AdvanceUntilAsync(() => _logins.Count >= 1);
+
+        await _sut.PreStop(Mock.Of<IBus>());
+        await StartBusAsync();
+        _loginRefused = false;
+
+        await AdvanceUntilAsync(() => _sut.FaultedEndpoints.Count == 0);
+        endpoint.Starts.Should().Be(1);
+        _log.Count(LogLevel.Error, "Receive endpoint faulted: ").Should().Be(1);
+    }
+
+    /// <summary>The bus stop ends MassTransit's own retries, and the next start skips the endpoint as well.</summary>
+    [Fact]
+    public async Task BusStopsAndStartsWhileTheBrokerIsUnreachable_TheEndpointIsRestarted()
+    {
+        await StartBusAsync();
+        var endpoint = new FakeEndpoint(_sut, "queue");
+        await endpoint.FaultAsync(Unreachable());
+
+        await _sut.PreStop(Mock.Of<IBus>());
+        await StartBusAsync();
+
+        await AdvanceUntilAsync(() => endpoint.Starts == 1);
+        _log.Count(LogLevel.Error, "").Should().Be(0);
+    }
+
+    /// <summary>A replica that waits for an exclusive queue of another one is retried by MassTransit: not given up.</summary>
+    [Fact]
+    public async Task RestartedEndpointWaitsForAnExclusiveQueue_IsNotFaultedAnyMore()
+    {
+        await StartBusAsync();
+        var standby = new FakeEndpoint(_sut, "standby") { LockedStarts = 1 };
+
+        await standby.FaultAsync(RefusedLogin());
+        await AdvanceUntilAsync(() => standby.Starts == 1 && _sut.FaultedEndpoints.Count == 0);
+        for (var second = 0; second < 120; second++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        standby.Starts.Should().Be(1, "MassTransit retries it");
+        _log.Count(LogLevel.Information, "Receive endpoint recovered: ").Should().Be(0);
+
+        await standby.FaultAsync(RefusedLogin());
+        _log.Count(LogLevel.Error, "Receive endpoint faulted: ").Should().Be(2, "the next outage is a new one");
+        await AdvanceUntilAsync(() => _sut.FaultedEndpoints.Count == 0);
+        standby.Starts.Should().Be(2);
     }
 
     [Fact]
@@ -306,6 +387,9 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
     private static RabbitMqConnectionException RefusedLogin() => new("refused",
         new BrokerUnreachableException(new AuthenticationFailureException("ACCESS_REFUSED")));
 
+    private static RabbitMqConnectionException Unreachable() => new("down",
+        new BrokerUnreachableException(new ConnectFailureException("refused", new IOException())));
+
     private Task StartBusAsync() => StartBusAsync(_sut);
 
     private static async Task StartBusAsync(EndpointRecoverySupervisor sut)
@@ -352,6 +436,9 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
 
         public int RefusedStarts { get; init; }
 
+        /// <summary>Starts whose queue is held by another connection: a transient fault and no Ready.</summary>
+        public int LockedStarts { get; init; }
+
         public int FailingStops { get; init; }
 
         public TaskCompletionSource? StopGate { get; init; }
@@ -374,12 +461,19 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
 
         private ReceiveEndpointHandle Start()
         {
-            var refused = Interlocked.Increment(ref _starts) <= RefusedStarts;
-            return Mock.Of<ReceiveEndpointHandle>(h => h.Ready == Task.Run(() => ReportAsync(refused)));
+            var start = Interlocked.Increment(ref _starts);
+            return Mock.Of<ReceiveEndpointHandle>(h =>
+                h.Ready == Task.Run(() => ReportAsync(start <= RefusedStarts, start <= LockedStarts)));
         }
 
-        private async Task<ReceiveEndpointReady> ReportAsync(bool refused)
+        private async Task<ReceiveEndpointReady> ReportAsync(bool refused, bool locked)
         {
+            if (locked)
+            {
+                await FaultAsync(new RabbitMqConnectionException("RESOURCE_LOCKED", new IOException()));
+                return await new TaskCompletionSource<ReceiveEndpointReady>().Task;
+            }
+
             if (refused)
             {
                 await FaultAsync(RefusedLogin());

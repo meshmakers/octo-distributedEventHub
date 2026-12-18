@@ -17,6 +17,8 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 ///     (configured at start, connected later, the reply endpoint of the bus). While endpoints are given up it checks the
 ///     login with one connection of its own per round, whatever the number of endpoints, with growing pauses and without
 ///     an end; only when the login works it stops and starts the endpoints, which keep their consumers.
+///     A stopped bus starts nothing, but what was down is remembered: MassTransit skips a faulted endpoint when the bus is
+///     started again, and the start succeeds without it.
 /// </remarks>
 internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBusObserver, IDisposable
 {
@@ -27,7 +29,9 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
     private static readonly TimeSpan RoundTimeout = TimeSpan.FromSeconds(30);
 
     private readonly Lock _lock = new();
-    private readonly Dictionary<IReceiveEndpoint, FaultedEndpoint> _faulted = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Endpoints that reported a fault and were not ready since, given up or still retried by MassTransit.</summary>
+    private readonly Dictionary<IReceiveEndpoint, DownEndpoint> _down = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Endpoints removed on purpose. Weak, so that it keeps none of them alive.</summary>
     private readonly ConditionalWeakTable<IReceiveEndpoint, object?> _removed = [];
@@ -63,7 +67,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         {
             lock (_lock)
             {
-                return _faulted.Values.Select(e => e.Name).Order(StringComparer.Ordinal).ToList();
+                return _down.Values.Where(e => e.GivenUp).Select(e => e.Name).Order(StringComparer.Ordinal).ToList();
             }
         }
     }
@@ -107,13 +111,12 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
             _stopping = true;
             _running?.Cancel();
             _running = null;
-            pending = [_loop, .. _faulted.Values.Select(e => e.Recovery)];
-            foreach (var endpoint in _faulted.Values)
+            pending = [_loop, .. _down.Values.Select(e => e.Recovery)];
+            foreach (var endpoint in _down.Values)
             {
-                _metrics.Removed(endpoint.Name);
+                // The stop ends MassTransit's own retries too, and its next start skips the endpoint.
+                endpoint.NeedsRestart = true;
             }
-
-            _faulted.Clear();
         }
 
         try
@@ -132,10 +135,10 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
 
     public Task Ready(ReceiveEndpointReady ready)
     {
-        FaultedEndpoint? endpoint;
+        DownEndpoint? endpoint;
         lock (_lock)
         {
-            if (!_faulted.Remove(ready.ReceiveEndpoint, out endpoint))
+            if (!_down.Remove(ready.ReceiveEndpoint, out endpoint) || !endpoint.GivenUp)
             {
                 return Task.CompletedTask;
             }
@@ -144,43 +147,62 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         }
 
         _logger.LogInformation("Receive endpoint recovered: {EndpointName} after {Duration}", endpoint.Name,
-            _time.GetElapsedTime(endpoint.FaultedSince));
+            _time.GetElapsedTime(endpoint.GivenUpSince));
         return Task.CompletedTask;
     }
 
     public Task Faulted(ReceiveEndpointFaulted faulted)
     {
-        if (!IsGivenUp(faulted.Exception))
-        {
-            return Task.CompletedTask;
-        }
-
-        string name;
+        var givenUp = IsGivenUp(faulted.Exception);
+        DownEndpoint? endpoint;
         lock (_lock)
         {
             // The stop of a removed endpoint can still report a login that was under way.
-            if (_stopping || _removed.TryGetValue(faulted.ReceiveEndpoint, out _))
+            if (_removed.TryGetValue(faulted.ReceiveEndpoint, out _))
             {
                 return Task.CompletedTask;
             }
 
-            if (_faulted.TryGetValue(faulted.ReceiveEndpoint, out var known))
+            if (!_down.TryGetValue(faulted.ReceiveEndpoint, out endpoint))
             {
-                known.NeedsRestart = true;
+                endpoint = new DownEndpoint(faulted.ReceiveEndpoint,
+                    EndpointRecoveryMetrics.GetEndpointName(faulted.InputAddress));
+                _down.Add(faulted.ReceiveEndpoint, endpoint);
+            }
+
+            endpoint.NeedsRestart |= givenUp || _stopping;
+            if (endpoint.GivenUp == givenUp || endpoint is { GivenUp: true, NeedsRestart: true })
+            {
                 EnsureLoop();
                 return Task.CompletedTask;
             }
 
-            name = EndpointRecoveryMetrics.GetEndpointName(faulted.InputAddress);
-            _faulted.Add(faulted.ReceiveEndpoint,
-                new FaultedEndpoint(faulted.ReceiveEndpoint, name, _time.GetTimestamp()) { NeedsRestart = true });
-            _metrics.Faulted(name);
-            EnsureLoop();
+            endpoint.GivenUp = givenUp;
+            if (givenUp)
+            {
+                endpoint.GivenUpSince = _time.GetTimestamp();
+                _metrics.Faulted(endpoint.Name);
+                EnsureLoop();
+            }
+            else
+            {
+                _metrics.Removed(endpoint.Name);
+            }
         }
 
-        // Once per outage and endpoint. Alerts match the text in front of the name: keep it.
-        _logger.LogError("Receive endpoint faulted: {EndpointName} ({Reason})", name,
-            faulted.Exception?.GetBaseException().Message);
+        var reason = faulted.Exception?.GetBaseException().Message;
+        if (givenUp)
+        {
+            // Once per outage and endpoint. Alerts match the text in front of the name: keep it.
+            _logger.LogError("Receive endpoint faulted: {EndpointName} ({Reason})", endpoint.Name, reason);
+        }
+        else
+        {
+            // Restarted, and the login works, but for example another replica holds its exclusive queue.
+            _logger.LogInformation("Receive endpoint is retried by MassTransit again: {EndpointName} ({Reason})",
+                endpoint.Name, reason);
+        }
+
         return Task.CompletedTask;
     }
 
@@ -194,16 +216,20 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
     /// </summary>
     public async Task ForgetAsync(IReceiveEndpoint receiveEndpoint, CancellationToken cancellationToken)
     {
-        FaultedEndpoint? endpoint;
+        DownEndpoint? endpoint;
         lock (_lock)
         {
             _removed.AddOrUpdate(receiveEndpoint, null);
-            if (!_faulted.Remove(receiveEndpoint, out endpoint))
+            if (!_down.Remove(receiveEndpoint, out endpoint))
             {
                 return;
             }
 
-            _metrics.Removed(endpoint.Name);
+            if (endpoint.GivenUp)
+            {
+                _metrics.Removed(endpoint.Name);
+            }
+
             endpoint.Cancel();
         }
 
@@ -247,7 +273,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
     /// <summary>Call with the lock held.</summary>
     private void EnsureLoop()
     {
-        if (_loopActive || _running == null || _faulted.Count == 0)
+        if (_loopActive || _running == null || !_down.Values.Any(NeedsCare))
         {
             return;
         }
@@ -265,7 +291,8 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
             {
                 await Task.Delay(GetPause(round, Random.Shared.NextDouble()), _time, cancellationToken)
                     .ConfigureAwait(false);
-                if (GetEndpointsToRestart().Count == 0 || !await IsLoginAcceptedAsync(cancellationToken).ConfigureAwait(false))
+                var waiting = CountEndpointsToRestart();
+                if (waiting == 0 || !await IsLoginAcceptedAsync(waiting, cancellationToken).ConfigureAwait(false))
                 {
                     continue;
                 }
@@ -287,19 +314,24 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
     {
         lock (_lock)
         {
-            return _loopActive = _faulted.Values.Any(e => e.NeedsRestart || !e.Recovery.IsCompleted);
+            return _loopActive = _down.Values.Any(NeedsCare);
         }
     }
 
-    private List<FaultedEndpoint> GetEndpointsToRestart()
+    /// <summary>A restarted endpoint keeps the loop and its pauses until it is ready or MassTransit retries it.</summary>
+    private static bool NeedsCare(DownEndpoint endpoint) => endpoint.NeedsRestart || endpoint.GivenUp;
+
+    private static bool CanRestart(DownEndpoint endpoint) => endpoint.NeedsRestart && endpoint.Recovery.IsCompleted;
+
+    private int CountEndpointsToRestart()
     {
         lock (_lock)
         {
-            return _faulted.Values.Where(e => e.NeedsRestart && e.Recovery.IsCompleted).ToList();
+            return _down.Values.Count(CanRestart);
         }
     }
 
-    private async Task<bool> IsLoginAcceptedAsync(CancellationToken cancellationToken)
+    private async Task<bool> IsLoginAcceptedAsync(int waiting, CancellationToken cancellationToken)
     {
         try
         {
@@ -311,7 +343,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
             // The client wraps a canceled login in an exception of its own; it must not reach the stop of the bus.
             cancellationToken.ThrowIfCancellationRequested();
             _logger.LogWarning("Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}",
-                FaultedEndpoints.Count, e.GetBaseException().Message);
+                waiting, e.GetBaseException().Message);
             return false;
         }
     }
@@ -321,7 +353,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         List<Task> recoveries = [];
         lock (_lock)
         {
-            foreach (var endpoint in _faulted.Values.Where(e => e.NeedsRestart && e.Recovery.IsCompleted))
+            foreach (var endpoint in _down.Values.Where(CanRestart))
             {
                 // Each endpoint on its own: one that waits for a long-running consumer does not hold up the others.
                 endpoint.Recovery = Task.Run(() => RestartAsync(endpoint, cancellationToken), CancellationToken.None);
@@ -339,14 +371,13 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         }
     }
 
-    private async Task RestartAsync(FaultedEndpoint endpoint, CancellationToken busStopping)
+    private async Task RestartAsync(DownEndpoint endpoint, CancellationToken busStopping)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(busStopping, endpoint.Removed);
         try
         {
             await endpoint.Endpoint.Stop(cancellation.Token).ConfigureAwait(false);
 
-            ReceiveEndpointHandle handle;
             lock (_lock)
             {
                 // Removal and bus stop cancel under the same lock: nothing is started after them.
@@ -356,21 +387,20 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
                 }
 
                 endpoint.NeedsRestart = false;
-                handle = endpoint.Endpoint.Start(CancellationToken.None);
-            }
+                var handle = endpoint.Endpoint.Start(CancellationToken.None);
 
-            // Observed also when the wait below is canceled and the start fails afterwards.
-            _ = handle.Ready.ContinueWith(t => _ = t.Exception, CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-            await handle.Ready.WaitAsync(cancellation.Token).ConfigureAwait(false);
+                // The outcome comes as Ready or Faulted; here the exception is only observed.
+                _ = handle.Ready.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
         }
         catch (Exception e)
         {
-            // A refused login is reported by Faulted as well; anything else must not end the attempts either.
+            // For example the stop failed: the attempts go on.
             lock (_lock)
             {
                 endpoint.NeedsRestart = true;
@@ -381,7 +411,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         }
     }
 
-    private sealed class FaultedEndpoint(IReceiveEndpoint endpoint, string name, long faultedSince)
+    private sealed class DownEndpoint(IReceiveEndpoint endpoint, string name)
     {
         private readonly CancellationTokenSource _removed = new();
 
@@ -389,7 +419,10 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
 
         public string Name { get; } = name;
 
-        public long FaultedSince { get; } = faultedSince;
+        /// <summary>MassTransit ended the receive loop; nobody but the supervisor starts the endpoint again.</summary>
+        public bool GivenUp { get; set; }
+
+        public long GivenUpSince { get; set; }
 
         public bool NeedsRestart { get; set; }
 

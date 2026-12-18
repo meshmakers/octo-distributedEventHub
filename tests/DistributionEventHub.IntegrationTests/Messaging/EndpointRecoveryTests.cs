@@ -111,19 +111,23 @@ public class EndpointRecoveryTests : IAsyncLifetime
         _received.Count("tick", "queued").Should().Be(1, "a tick sent during the outage waits in the durable queue");
     }
 
-    /// <summary>An endpoint removed during the outage stays removed; the others recover.</summary>
+    /// <summary>
+    ///     An endpoint removed during the outage stays removed; the others recover. The process has sent no command yet, so
+    ///     its reply endpoint is idle and does not give up: its first command after the outage must still get the reply.
+    /// </summary>
     [Fact]
     public async Task EndpointRemovedDuringTheOutage_IsNotStartedAgain()
     {
         await _broker.RefuseVictimLoginsAsync();
-        await WaitUntilEveryEndpointGaveUpAsync();
+        await WaitUntilEveryEndpointGaveUpAsync(3);
         await _ticks.DisposeAsync();
         await SendTickAsync("removed");
         await _broker.AcceptVictimLoginsAsync();
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         (await RequestAsync(_peer, VictimCommand, "after")).Id.Should().Be("after");
-        _victimLog.Count("Receive endpoint recovered: ").Should().Be(3);
+        (await RequestAsync(_victim, PeerCommand, "first")).Id.Should().Be("first");
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(2);
         _received.Count("tick", "removed").Should().Be(0);
 
         // The message is still in the durable queue: a new registration under the same name gets it, so nobody else did.
@@ -134,6 +138,27 @@ public class EndpointRecoveryTests : IAsyncLifetime
             return Task.CompletedTask;
         });
         (await received.Task.WaitAsync(Patience, TestContext.Current.CancellationToken)).Should().Be("removed");
+    }
+
+    /// <summary>
+    ///     A process that stops and starts its bus during the outage: MassTransit skips the faulted endpoints, so the start
+    ///     succeeds without them.
+    /// </summary>
+    [Fact]
+    public async Task BusStoppedAndStartedDuringTheOutage_EveryEndpointReceivesAgain()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+        await _broker.RefuseVictimLoginsAsync();
+        await WaitUntilEveryEndpointGaveUpAsync();
+
+        var control = _victim.GetRequiredService<IEventHubControl>();
+        await control.StopAsync(TestContext.Current.CancellationToken);
+        await control.StartAsync(TestContext.Current.CancellationToken);
+        await _broker.AcceptVictimLoginsAsync();
+
+        await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        await AssertEverythingArrivesOnceAsync("after");
+        (await CheckVictimHealthAsync()).Status.Should().Be(HealthStatus.Healthy);
     }
 
     /// <summary>The broker only goes away and comes back: MassTransit reconnects, no endpoint gives up.</summary>
@@ -156,11 +181,11 @@ public class EndpointRecoveryTests : IAsyncLifetime
     ///     Broadcast, ticks, command and the reply endpoint of the bus. Read from the endpoint events, not from MassTransit's
     ///     log: its log context belongs to the first bus of the process, which is the peer's.
     /// </summary>
-    private async Task WaitUntilEveryEndpointGaveUpAsync()
+    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 4)
     {
         try
         {
-            await TestHelpers.WaitForCondition(() => _gaveUp.Endpoints.Count >= 4, Patience);
+            await TestHelpers.WaitForCondition(() => _gaveUp.Endpoints.Count >= count, Patience);
         }
         catch (TimeoutException e)
         {

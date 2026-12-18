@@ -913,7 +913,11 @@ configuration in the consuming service:
   login works are the endpoints stopped and started. Wrong credentials therefore cost about one login per minute.
 - It starts nothing once the bus stops or the `EndpointHandle` of the endpoint is disposed.
 - It supervises a **started** bus. When `IEventHubControl.StartAsync` itself fails, the caller gets the exception and owns
-  the next attempt. `EndpointHandle.WaitUntilReadyAsync` also still throws when the first login of a new endpoint is
+  the next attempt. MassTransit skips faulted endpoints in that next start, so `StartAsync` can succeed while the login
+  is still refused; the supervisor restarts them once it works. The same holds for a bus stopped and started during the
+  outage, also when the broker was only unreachable.
+- When a restarted endpoint waits for something else, such as an exclusive queue another replica holds, MassTransit
+  retries it as usual and it does not count as faulted any more. `EndpointHandle.WaitUntilReadyAsync` also still throws when the first login of a new endpoint is
   refused; the endpoint recovers later if the handle is kept.
 - It never restarts the process.
 
@@ -924,9 +928,10 @@ out for their sender, and broadcasts sent during the outage are lost, as with ev
 |---|---|
 | Log, Error, once per outage and endpoint | `Receive endpoint faulted: {EndpointName} ({Reason})` |
 | Log, Information | `Receive endpoint recovered: {EndpointName} after {Duration}` |
+| Log, Information | `Receive endpoint is retried by MassTransit again: {EndpointName} ({Reason})` |
 | Log, Warning, once per round | `Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}` |
 | Meter | `Meshmakers.Octo.DistributionEventHub`; exported only if the process adds it to its meter provider |
-| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery |
+| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery or when MassTransit retries again |
 | Counters | `octo.eventhub.endpoint.faults`, `octo.eventhub.endpoint.recoveries` |
 | Health check | `EventHubEndpoints`: Degraded, names the faulted endpoints; tag `eventhub`, not `ready` |
 
