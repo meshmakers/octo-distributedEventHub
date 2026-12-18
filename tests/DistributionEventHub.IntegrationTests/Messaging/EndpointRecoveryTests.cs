@@ -28,6 +28,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
     private readonly string _prefix = $"recovery-{Guid.NewGuid():N}";
     private readonly RecoveryLedger _received = new();
     private readonly RecoveryLog _victimLog = new();
+    private readonly GaveUpObserver _gaveUp = new();
     private ThrowawayRabbitMq _broker = null!;
     private ServiceProvider _victim = null!;
     private ServiceProvider _peer = null!;
@@ -41,6 +42,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         _victim = await StartAsync("Victim", ThrowawayRabbitMq.VictimUser, ThrowawayRabbitMq.VictimPassword,
             _victimLog, c => c.AddBroadcastEventConsumer<RecoveryBroadcastConsumer, RecoveryBroadcast>());
 
+        _victim.GetRequiredService<IBusControl>().ConnectReceiveEndpointObserver(_gaveUp);
         var control = _victim.GetRequiredService<IEventHubControl>();
         var ticks = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
         {
@@ -85,18 +87,14 @@ public class EndpointRecoveryTests : IAsyncLifetime
     [Fact]
     public async Task Spike_StopAndStart_RevivesEveryKindOfEndpoint()
     {
-        var gaveUp = new GaveUpObserver();
-        _victim.GetRequiredService<IBusControl>().ConnectReceiveEndpointObserver(gaveUp);
         await AssertEverythingArrivesOnceAsync("before");
 
         await _broker.RefuseVictimLoginsAsync();
-        // broadcast, ticks, command and the reply endpoint of the bus
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("ReceiveTransport Cannot Retry") >= 4, Patience);
+        await WaitUntilEveryEndpointGaveUpAsync();
         await SendTickAsync("queued");
         await _broker.AcceptVictimLoginsAsync();
-        gaveUp.Endpoints.Should().HaveCount(4);
 
-        await Task.WhenAll(gaveUp.Endpoints.Values.Select(async endpoint =>
+        await Task.WhenAll(_gaveUp.Endpoints.Values.Select(async endpoint =>
         {
             await endpoint.Stop(TestContext.Current.CancellationToken);
             await endpoint.Start(CancellationToken.None).Ready.WaitAsync(Patience, TestContext.Current.CancellationToken);
@@ -114,7 +112,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await AssertEverythingArrivesOnceAsync("before");
 
         await _broker.RefuseVictimLoginsAsync();
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("ReceiveTransport Cannot Retry") >= 4, Patience);
+        await WaitUntilEveryEndpointGaveUpAsync();
         await SendTickAsync("queued");
         await _broker.AcceptVictimLoginsAsync();
 
@@ -135,7 +133,24 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         await AssertEverythingArrivesOnceAsync("after");
-        _victimLog.Count("ReceiveTransport Cannot Retry").Should().Be(0, "an unreachable broker is retried for ever");
+        _gaveUp.Endpoints.Should().BeEmpty("an unreachable broker is retried for ever");
+    }
+
+    /// <summary>
+    ///     Broadcast, ticks, command and the reply endpoint of the bus. Read from the endpoint events, not from MassTransit's
+    ///     log: its log context belongs to the first bus of the process, which is the peer's.
+    /// </summary>
+    private async Task WaitUntilEveryEndpointGaveUpAsync()
+    {
+        try
+        {
+            await TestHelpers.WaitForCondition(() => _gaveUp.Endpoints.Count >= 4, Patience);
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"Only these endpoints gave up: {string.Join(", ", _gaveUp.Endpoints.Keys)}. " +
+                                       $"Last faults: {string.Join(" | ", _gaveUp.LastFaults)}", e);
+        }
     }
 
     private static Task WaitUntilAllEndpointsAsync(bool healthy, params ServiceProvider[] processes) =>
@@ -209,7 +224,11 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
     private sealed class GaveUpObserver : IReceiveEndpointObserver
     {
+        private readonly ConcurrentDictionary<Uri, string> _lastFaults = new();
+
         public ConcurrentDictionary<Uri, IReceiveEndpoint> Endpoints { get; } = new();
+
+        public IEnumerable<string> LastFaults => _lastFaults.Select(f => $"{f.Key}: {f.Value}");
 
         public Task Ready(ReceiveEndpointReady ready) => Task.CompletedTask;
 
@@ -219,6 +238,8 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
         public Task Faulted(ReceiveEndpointFaulted faulted)
         {
+            _lastFaults[faulted.InputAddress] =
+                $"{faulted.Exception?.GetType().Name} ({faulted.Exception?.GetBaseException().GetType().Name})";
             if (faulted.Exception is ConnectionException { IsTransient: false })
             {
                 Endpoints[faulted.InputAddress] = faulted.ReceiveEndpoint;
