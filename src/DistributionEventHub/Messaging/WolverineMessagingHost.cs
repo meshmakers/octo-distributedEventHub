@@ -389,6 +389,57 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
     private IConnection? _probeConnection;
     private readonly SemaphoreSlim _probeGate = new(1, 1);
 
+    /// <summary>
+    ///     The supervisor's round probe: reuses one connection of its own for every round instead of a login per round. An
+    ///     open connection is checked with a channel (a round trip); a closed or broken one is dropped and opened again,
+    ///     which is the login probe. Throws the failure of the login or the connection.
+    /// </summary>
+    private async Task ProbeBrokerAsync(CancellationToken cancellationToken)
+    {
+        await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_probeConnection is { IsOpen: true })
+            {
+                try
+                {
+                    await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    _logger.LogDebug(e, "The probe connection no longer answers; opening it again");
+                }
+            }
+
+            await DropProbeConnectionAsync().ConfigureAwait(false);
+            _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+
+    /// <summary>Call with the probe gate held.</summary>
+    private async Task DropProbeConnectionAsync()
+    {
+        var old = _probeConnection;
+        _probeConnection = null;
+        if (old != null)
+        {
+            try
+            {
+                await old.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                _logger.LogDebug(e, "Closing the probe connection failed");
+            }
+        }
+    }
+
     /// <summary>The number of ready messages in a queue, or null when it cannot be read (a passive declare).</summary>
     public async Task<uint?> GetPendingMessageCountAsync(string queueName, CancellationToken cancellationToken)
     {
@@ -746,7 +797,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                 var wasDown = _brokerProblem != null;
                 try
                 {
-                    await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+                    await ProbeBrokerAsync(cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -1013,6 +1064,16 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             _logger.LogWarning(e, "Stopping the event host failed");
+        }
+
+        await _probeGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await DropProbeConnectionAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _probeGate.Release();
         }
     }
 }

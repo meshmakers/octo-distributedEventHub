@@ -204,6 +204,28 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await AssertEverythingArrivesOnceAsync("after");
     }
 
+    /// <summary>
+    ///     The supervisor probes the broker every round with one connection of its own that it keeps: while the broker runs
+    ///     and nothing is lost, a round opens no new connection (the broker counts the logins it accepted).
+    /// </summary>
+    [Fact]
+    public async Task SupervisorProbe_DoesNotOpenANewConnectionPerRound()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+        // The first rounds open the probe connection; after that nothing may log in.
+        await Task.Delay(WolverineMessagingHost.InitialPause * 2 + TimeSpan.FromSeconds(2),
+            TestContext.Current.CancellationToken);
+        var opened = await _broker.CountVictimConnectionsOpenedAsync();
+
+        // At least six rounds.
+        await Task.Delay(WolverineMessagingHost.InitialPause * 6 + TimeSpan.FromSeconds(2),
+            TestContext.Current.CancellationToken);
+
+        (await _broker.CountVictimConnectionsOpenedAsync()).Should().Be(opened,
+            "a round of the supervisor reuses its probe connection instead of logging in again");
+        await AssertEverythingArrivesOnceAsync("after");
+    }
+
     /// <summary>The broker only goes away and comes back: MassTransit reconnects, no endpoint gives up.</summary>
     [Fact]
     public async Task BrokerStoppedAndStarted_EveryEndpointReceivesAgainAndNoneGaveUp()

@@ -87,6 +87,13 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
         return (stdout + stderr).Split($"login refused: user '{VictimUser}'").Length - 1;
     }
 
+    /// <summary>Number of logins of the victim the broker accepted so far, that is, of connections it opened for it.</summary>
+    public async Task<int> CountVictimConnectionsOpenedAsync()
+    {
+        var (stdout, stderr) = await _container.GetLogsAsync();
+        return (stdout + stderr).Split($"user '{VictimUser}' authenticated").Length - 1;
+    }
+
     /// <summary>Name, ready messages and consumers of every queue, to explain a failed assertion.</summary>
     public async Task<string> ListQueuesAsync()
     {
