@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!-- AB#11755 SPIKE (not production code, never packed or published): Wolverine <-> MassTransit 8.5.12 interop
+         against the lane's RabbitMQ, using the real DistributionEventHub library on the MassTransit side. -->
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <AssemblyName>Meshmakers.Octo.Common.DistributionEventHub.WolverineSpike</AssemblyName>
+        <RootNamespace>WolverineSpike</RootNamespace>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <IsPackable>false</IsPackable>
+        <IsTestProject>true</IsTestProject>
+        <OutputType>Exe</OutputType>
+        <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+        <Configurations>Debug;Release;DebugL</Configurations>
+        <Platforms>AnyCPU</Platforms>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+        <PackageReference Include="xunit.v3.mtp-off" Version="4.0.3" />
+        <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1">
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+            <PrivateAssets>all</PrivateAssets>
+        </PackageReference>
+        <PackageReference Include="FluentAssertions" Version="8.11.0" />
+        <PackageReference Include="WolverineFx.RabbitMQ" Version="7.4.2" />
+        <PackageReference Include="WolverineFx.RuntimeCompilation" Version="7.4.2" />
+        <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.15" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\..\src\DistributionEventHub\DistributionEventHub.csproj" />
+    </ItemGroup>
+
+</Project>
