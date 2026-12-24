@@ -52,11 +52,20 @@ internal sealed class ListenerSpec
     /// </summary>
     public ListenerSpec Merge(ListenerSpec other)
     {
-        if (AllHandlers.Any(h => h.MessageType == other.MessageType))
+        // Two consumers of one message type on one queue (a service's own consumer and the shared infrastructure
+        // consumer) both receive every message, as with MassTransit: their handlers are chained; a failure of either
+        // fails the message and the retry runs both again.
+        var mine = AllHandlers.ToList();
+        var merged = new List<ListenerMessageHandler>();
+        foreach (var handler in mine)
         {
-            throw new InvalidOperationException(
-                $"The queue {QueueName} has two consumers of {other.MessageType.FullName}.");
+            var sameType = other.AllHandlers.Where(h => h.MessageType == handler.MessageType).ToList();
+            merged.Add(sameType.Count == 0
+                ? handler
+                : handler with { Handler = Chain(handler.Handler, sameType.Select(h => h.Handler).ToList()) });
         }
+
+        merged.AddRange(other.AllHandlers.Where(h => mine.All(m => m.MessageType != h.MessageType)));
 
         return new ListenerSpec
         {
@@ -70,10 +79,39 @@ internal sealed class ListenerSpec
             ConcurrentMessageLimit = ConcurrentMessageLimit,
             DeclareQueueExchange = DeclareQueueExchange,
             Bindings = Bindings.Concat(other.Bindings.Where(b => !Bindings.Contains(b))).ToList(),
-            Handler = Handler,
-            AdditionalHandlers = AdditionalHandlers.Concat(other.AllHandlers).ToList()
+            Handler = merged[0].Handler,
+            AdditionalHandlers = merged.Skip(1).ToList()
         };
     }
+
+    private static Func<object, CancellationToken, Task> Chain(
+        Func<object, CancellationToken, Task> first, IReadOnlyList<Func<object, CancellationToken, Task>> more) =>
+        async (message, ct) =>
+        {
+            // Every consumer sees the message, as when MassTransit ran them side by side; failures surface together.
+            var failures = new List<Exception>();
+            foreach (var handler in new[] { first }.Concat(more))
+            {
+                try
+                {
+                    await handler(message, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failures.Add(ex);
+                }
+            }
+
+            if (failures.Count == 1)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            }
+
+            if (failures.Count > 1)
+            {
+                throw new AggregateException(failures);
+            }
+        };
 }
 
 /// <summary>The handler of one message type received on a queue.</summary>
