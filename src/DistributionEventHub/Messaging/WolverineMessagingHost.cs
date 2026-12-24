@@ -23,7 +23,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 ///     receive endpoints are added and removed at runtime, and the messages keep the MassTransit envelope so that
 ///     instances of earlier versions on the same broker still understand them.
 /// </summary>
-internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
+internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable, IDisposable
 {
     /// <summary>Pause between two rounds of the supervisor while all is well, and the first one after a failure.</summary>
     internal static readonly TimeSpan InitialPause = TimeSpan.FromSeconds(5);
@@ -1030,6 +1030,13 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
     }
 
     private static TimeSpan Next(TimeSpan pause) => TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, MaximumPause.Ticks));
+
+    /// <summary>
+    ///     A service provider that is disposed synchronously (test hosts, <c>WebApplicationFactory</c>, legacy shutdown
+    ///     code) throws for a singleton that only implements <see cref="IAsyncDisposable" />. This runs the
+    ///     asynchronous disposal on the thread pool so that it cannot deadlock on a synchronization context.
+    /// </summary>
+    public void Dispose() => Task.Run(async () => await DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
 
     public async ValueTask DisposeAsync()
     {
