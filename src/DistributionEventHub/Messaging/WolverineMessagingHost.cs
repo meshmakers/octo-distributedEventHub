@@ -25,8 +25,19 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 /// </summary>
 internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 {
+    /// <summary>Pause between two rounds of the supervisor while all is well, and the first one after a failure.</summary>
     internal static readonly TimeSpan InitialPause = TimeSpan.FromSeconds(5);
-    internal static readonly TimeSpan MaximumPause = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    ///     The longest pause while the broker is not reachable. The supervisor is the only one that brings the queues back
+    ///     (a restarted broker lost its non-durable ones), so the pause is also the delay between the broker's return and the
+    ///     events flowing again; a probe of an unreachable broker costs one refused connection. MassTransit 8.5.12 was back
+    ///     after about 15 s.
+    /// </summary>
+    internal static readonly TimeSpan MaximumPause = TimeSpan.FromSeconds(10);
+
+    /// <summary>The pause after a refused login: every probe is a failed login, so they are far apart.</summary>
+    internal static readonly TimeSpan LoginRefusedPause = TimeSpan.FromSeconds(60);
 
     /// <summary>
     ///     How often and how long apart a send is tried again while the broker or the connection is away. MassTransit 8.5.12
@@ -746,7 +757,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                         await FaultHostAsync(cancellationToken).ConfigureAwait(false);
                     }
 
-                    pause = Next(pause);
+                    pause = IsLoginRefused(e) ? LoginRefusedPause : Next(pause);
                     continue;
                 }
 
