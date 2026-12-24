@@ -566,7 +566,26 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
             }
         }
 
-        queue.UseMassTransitInterop(i => i.UseSystemTextJsonForSerialization());
+        if (spec.AdditionalHandlers.Count == 0)
+        {
+            queue.UseMassTransitInterop(i => i.UseSystemTextJsonForSerialization());
+        }
+        else
+        {
+            // Several message types on one queue: the mapper names the type of each message from the envelope.
+            var typeReader = new MassTransitMessageTypeReader(spec.AllHandlers.Select(h => h.MessageType));
+            var mapper = new RabbitMqEnvelopeMapper(queue, runtime);
+            mapper.InteropWithMassTransit(i => i.UseSystemTextJsonForSerialization());
+            mapper.MapIncomingProperty(x => x.MessageType!, (envelope, _) =>
+            {
+                if (envelope.Data is { } data && typeReader.Read(data) is { } name)
+                {
+                    envelope.MessageType = name;
+                }
+            });
+            queue.EnvelopeMapper = mapper;
+        }
+
         if (spec.PrefetchCount is { } prefetch)
         {
             queue.PreFetchCount = (ushort)prefetch;
@@ -577,12 +596,19 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
             queue.MaxDegreeOfParallelism = limit;
         }
 
-        var handler = (IMessageHandler)Activator.CreateInstance(
-            typeof(EventListenerHandler<>).MakeGenericType(spec.MessageType),
-            spec.QueueName, spec.Handler, (Func<object, Exception, Task>)((message, _) => MoveToErrorQueueAsync(spec, message)),
-            _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null)!;
-        queue.MessageType = spec.MessageType;
-        queue.RegisterStickyMessageHandler(spec.MessageType, handler);
+        foreach (var messageHandler in spec.AllHandlers)
+        {
+            var handler = (IMessageHandler)Activator.CreateInstance(
+                typeof(EventListenerHandler<>).MakeGenericType(messageHandler.MessageType),
+                spec.QueueName, messageHandler.Handler,
+                (Func<object, Exception, Task>)((message, _) => MoveToErrorQueueAsync(spec, message)),
+                _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null)!;
+            queue.RegisterStickyMessageHandler(messageHandler.MessageType, handler);
+        }
+
+        // Wolverine gives every message of a queue with a message type that type (an envelope rule); a queue with several
+        // message types names each from its envelope instead (see the mapper above).
+        queue.MessageType = spec.AdditionalHandlers.Count == 0 ? spec.MessageType : null;
         _ = runtime;
         return queue;
     }
@@ -936,5 +962,18 @@ internal sealed class WolverineListenerRegistry
 
     public IReadOnlyList<ListenerSpec> Specs => _specs;
 
-    public void Add(ListenerSpec spec) => _specs.Add(spec);
+    public void Add(ListenerSpec spec)
+    {
+        // One queue, several consumers of different message types (e.g. announce and withdraw of the CK method
+        // handlers): one receive endpoint with all of them, as MassTransit's endpoint of that name had.
+        var index = _specs.FindIndex(s => s.QueueName == spec.QueueName);
+        if (index < 0)
+        {
+            _specs.Add(spec);
+        }
+        else
+        {
+            _specs[index] = _specs[index].Merge(spec);
+        }
+    }
 }

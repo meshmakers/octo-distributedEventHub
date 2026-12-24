@@ -15,6 +15,7 @@ public class BroadcastEventTests : IAsyncLifetime
     private readonly RabbitMqFixture _rabbitMq;
     private ServiceProvider _serviceProvider = null!;
     private readonly List<ReceivedBroadcastMessage> _receivedMessages = [];
+    private readonly List<string> _receivedSecond = [];
 
     public BroadcastEventTests(RabbitMqFixture rabbitMq)
     {
@@ -35,11 +36,14 @@ public class BroadcastEventTests : IAsyncLifetime
         });
 
         services.AddSingleton(_receivedMessages);
+        services.AddSingleton(_receivedSecond);
         services.AddDistributionEventHub(config =>
         {
             config.UniqueServiceAddress = "BroadcastTestService";
             config.AutomaticallyStartBusDuringStartup = false;
             config.AddBroadcastEventConsumer<TestBroadcastConsumer, TestBroadcastMessage>();
+            // Two consumers of different messages on the instance queue of the service, as a MassTransit endpoint served them.
+            config.AddBroadcastEventConsumer<TestSecondBroadcastConsumer, TestSecondBroadcastMessage>();
         });
 
         _serviceProvider = services.BuildServiceProvider();
@@ -75,6 +79,22 @@ public class BroadcastEventTests : IAsyncLifetime
             TimeSpan.FromSeconds(10));
 
         _receivedMessages.Should().ContainSingle(m => m.Id == message.Id);
+    }
+
+    [Fact]
+    public async Task PublishAsync_TwoMessageTypesOnOneInstanceQueue_EachReachesItsOwnConsumer()
+    {
+        var eventHub = _serviceProvider.GetRequiredService<IDistributionEventHubService>();
+        var first = new TestBroadcastMessage { Id = Guid.NewGuid().ToString(), Content = "first" };
+        var second = new TestSecondBroadcastMessage { Id = Guid.NewGuid().ToString() };
+
+        await eventHub.PublishAsync(second);
+        await eventHub.PublishAsync(first);
+
+        await TestHelpers.WaitForCondition(() => _receivedMessages.Any(m => m.Id == first.Id), TimeSpan.FromSeconds(10));
+        await TestHelpers.WaitForCondition(() => _receivedSecond.Contains(second.Id), TimeSpan.FromSeconds(10));
+        _receivedMessages.Should().ContainSingle(m => m.Id == first.Id);
+        _receivedSecond.Should().ContainSingle(id => id == second.Id);
     }
 
     [Fact]
@@ -129,6 +149,24 @@ public class TestBroadcastConsumer : IDistributedConsumer<TestBroadcastMessage>
         {
             _receivedMessages.Add(new ReceivedBroadcastMessage(context.Message.Id, DateTime.UtcNow));
         }
+        return Task.CompletedTask;
+    }
+}
+
+public record TestSecondBroadcastMessage
+{
+    public string Id { get; init; } = null!;
+}
+
+public class TestSecondBroadcastConsumer(List<string> received) : IDistributedConsumer<TestSecondBroadcastMessage>
+{
+    public Task ConsumeAsync(IDistributedContext<TestSecondBroadcastMessage> context)
+    {
+        lock (received)
+        {
+            received.Add(context.Message.Id);
+        }
+
         return Task.CompletedTask;
     }
 }

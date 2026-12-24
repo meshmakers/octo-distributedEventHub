@@ -35,4 +35,46 @@ internal sealed class ListenerSpec
 
     /// <summary>Handles one message. A thrown exception is retried and finally moved to the error queue.</summary>
     public required Func<object, CancellationToken, Task> Handler { get; init; }
+
+    /// <summary>
+    ///     Further message types the same queue receives (several consumers of one queue, as one MassTransit receive
+    ///     endpoint served several consumers). Their exchanges are in <see cref="Bindings" />.
+    /// </summary>
+    public IReadOnlyList<ListenerMessageHandler> AdditionalHandlers { get; init; } = [];
+
+    /// <summary>Every message type of the queue with its handler, the first one being <see cref="MessageType" />.</summary>
+    public IEnumerable<ListenerMessageHandler> AllHandlers =>
+        new[] { new ListenerMessageHandler(MessageType, Handler) }.Concat(AdditionalHandlers);
+
+    /// <summary>
+    ///     Adds the message type of <paramref name="other" />, declared for the same queue, to this spec: its handler and
+    ///     the bindings this spec lacks. The queue settings of this (first) spec stay.
+    /// </summary>
+    public ListenerSpec Merge(ListenerSpec other)
+    {
+        if (AllHandlers.Any(h => h.MessageType == other.MessageType))
+        {
+            throw new InvalidOperationException(
+                $"The queue {QueueName} has two consumers of {other.MessageType.FullName}.");
+        }
+
+        return new ListenerSpec
+        {
+            QueueName = QueueName,
+            MessageType = MessageType,
+            Durable = Durable,
+            AutoDelete = AutoDelete,
+            Exclusive = Exclusive,
+            ExpiresAfter = ExpiresAfter,
+            PrefetchCount = PrefetchCount,
+            ConcurrentMessageLimit = ConcurrentMessageLimit,
+            DeclareQueueExchange = DeclareQueueExchange,
+            Bindings = Bindings.Concat(other.Bindings.Where(b => !Bindings.Contains(b))).ToList(),
+            Handler = Handler,
+            AdditionalHandlers = AdditionalHandlers.Concat(other.AllHandlers).ToList()
+        };
+    }
 }
+
+/// <summary>The handler of one message type received on a queue.</summary>
+internal sealed record ListenerMessageHandler(Type MessageType, Func<object, CancellationToken, Task> Handler);
