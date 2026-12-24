@@ -201,6 +201,12 @@ public class EndpointRecoveryTests : IAsyncLifetime
                 return false;
             }
         }, Patience, TimeSpan.FromSeconds(1));
+        await TestHelpers.WaitForConditionAsync(async () =>
+        {
+            var consumers = EventQueueConsumers(await _broker.ListQueuesAsync());
+            return consumers.Count > 0 && consumers.Values.All(c => c == 1);
+        }, Patience, TimeSpan.FromSeconds(1));
+        await AssertOneConsumerPerEventQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
     }
 
@@ -237,6 +243,8 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await _broker.StartBrokerAsync();
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        // Healthy means received from now on: at that moment every event queue has its consumer, not none and not a stale one.
+        await AssertOneConsumerPerEventQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
         _gaveUp.Endpoints.Should().BeEmpty("an unreachable broker is retried for ever");
         _victimLog.Count("Receive endpoint faulted: ").Should().Be(0);
@@ -259,6 +267,22 @@ public class EndpointRecoveryTests : IAsyncLifetime
                                        $"Last faults: {string.Join(" | ", _gaveUp.LastFaults)}", e);
         }
     }
+
+    private async Task AssertOneConsumerPerEventQueueAsync()
+    {
+        var queues = await _broker.ListQueuesAsync();
+        var because = "every event endpoint has one consumer, none and a stale one lose messages. Queues: " +
+                      queues;
+        EventQueueConsumers(queues).Should().NotBeEmpty(because).And.OnlyContain(q => q.Value == 1, because);
+    }
+
+    /// <summary>Consumers per event queue (the routed tick queue and the broadcast queues) from the broker's queue list.</summary>
+    private static Dictionary<string, int> EventQueueConsumers(string queueList) => queueList
+        .Split([" | ", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(line => line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries))
+        .Where(f => f.Length >= 3 && (f[0].Contains("ticks") || f[0].Contains("octo::service::")) &&
+                    int.TryParse(f[^1], out _))
+        .ToDictionary(f => f[0], f => int.Parse(f[^1]));
 
     /// <summary>The bus endpoints and the event host of every process are healthy, or all of them are not.</summary>
     private static Task WaitUntilAllEndpointsAsync(bool healthy, params ServiceProvider[] processes) =>
@@ -299,8 +323,19 @@ public class EndpointRecoveryTests : IAsyncLifetime
             (await RequestAsync(_victim, PeerCommand, id + suffix)).Id.Should().Be(id + suffix);
         }
 
-        await TestHelpers.WaitForCondition(
-            () => _received.Count("broadcast", id + "-end") > 0 && _received.Count("tick", id + "-end") > 0, Patience);
+        try
+        {
+            await TestHelpers.WaitForCondition(
+                () => _received.Count("broadcast", id + "-end") > 0 && _received.Count("tick", id + "-end") > 0,
+                Patience);
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"Not received by the victim: broadcast {_received.Count("broadcast", id)}/" +
+                                       $"{_received.Count("broadcast", id + "-end")}, tick {_received.Count("tick", id)}/" +
+                                       $"{_received.Count("tick", id + "-end")} (plain/end). Queues: {await _broker.ListQueuesAsync()} " +
+                                       $"Victim log: {_victimLog.Tail(30)} Peer log: {_peerLog.Tail(15)}", e);
+        }
         foreach (var kind in new[] { "broadcast", "tick", "command" })
         {
             _received.Count(kind, id).Should().Be(1, "the {0} must arrive exactly once", kind);

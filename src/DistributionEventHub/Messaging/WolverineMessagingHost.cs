@@ -794,7 +794,6 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
             try
             {
                 await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
-                var wasDown = _brokerProblem != null;
                 try
                 {
                     await ProbeBrokerAsync(cancellationToken).ConfigureAwait(false);
@@ -802,11 +801,12 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     ReportBrokerFailure(e);
-                    if (IsLoginRefused(e))
-                    {
-                        // Wolverine would try its connections again and again with the refused login: one probe per round.
-                        await FaultHostAsync(cancellationToken).ConfigureAwait(false);
-                    }
+                    // A refused login: Wolverine would try its connections again and again with it, one probe per round.
+                    // An unreachable broker: the connections of this host recover by themselves and take their old consumers
+                    // back with them, next to the ones a restart declares (every queue then has a consumer that receives and
+                    // forgets). The host ends with the first failed round, so that nothing of it can recover; the next
+                    // round that reaches the broker starts a new one.
+                    await FaultHostAsync(IsLoginRefused(e), cancellationToken).ConfigureAwait(false);
 
                     pause = IsLoginRefused(e) ? LoginRefusedPause : Next(pause);
                     continue;
@@ -815,10 +815,6 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                 if (_host == null)
                 {
                     await EnsureHostAsync(cancellationToken).ConfigureAwait(false);
-                }
-                else if (wasDown)
-                {
-                    await RestartRunningAsync(cancellationToken).ConfigureAwait(false);
                 }
 
                 _brokerProblem = null;
@@ -888,9 +884,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 
     /// <summary>
     ///     The endpoints that received until the login was refused are faulted (one Error each, as the bus endpoints
-    ///     do) and the Wolverine host is stopped; the supervisor starts it again when the broker accepts the login.
+    ///     do), those of an unreachable broker are stopped (one Warning each, the bus endpoints retry for ever) and the
+    ///     Wolverine host is stopped; the supervisor starts it again when the broker accepts the login.
     /// </summary>
-    private async Task FaultHostAsync(CancellationToken cancellationToken)
+    private async Task FaultHostAsync(bool loginRefused, CancellationToken cancellationToken)
     {
         IHost? host;
         List<string> faulted = [];
@@ -924,7 +921,14 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 
         foreach (var queue in faulted)
         {
-            _logger.LogError("Receive endpoint faulted: {Queue} (broker login refused)", queue);
+            if (loginRefused)
+            {
+                _logger.LogError("Receive endpoint faulted: {Queue} (broker login refused)", queue);
+            }
+            else
+            {
+                _logger.LogWarning("Receive endpoint stopped: {Queue} (broker not reachable)", queue);
+            }
         }
 
         if (host == null)
@@ -1026,33 +1030,6 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
     }
 
     private static TimeSpan Next(TimeSpan pause) => TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, MaximumPause.Ticks));
-
-    /// <summary>After an outage every endpoint is declared and started again: a restarted broker lost its non-durable queues.</summary>
-    private async Task RestartRunningAsync(CancellationToken cancellationToken)
-    {
-        ListenerRegistration[] running;
-        lock (_lock)
-        {
-            running = _registrations.Where(r => r.State != ListenerState.Pending && r.Endpoint != null && !r.Disposed)
-                .ToArray();
-        }
-
-        foreach (var registration in running)
-        {
-            try
-            {
-                await StopListenerAsync(registration, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                _logger.LogDebug(e, "Stopping the receive endpoint {Queue} before its restart failed",
-                    registration.Spec.QueueName);
-            }
-
-            registration.State = ListenerState.Faulted;
-            await TryStartAsync(registration, cancellationToken).ConfigureAwait(false);
-        }
-    }
 
     public async ValueTask DisposeAsync()
     {
