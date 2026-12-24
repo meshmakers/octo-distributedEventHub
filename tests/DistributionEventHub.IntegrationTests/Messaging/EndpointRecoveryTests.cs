@@ -179,6 +179,31 @@ public class EndpointRecoveryTests : IAsyncLifetime
         (await CheckVictimHealthAsync()).Status.Should().Be(HealthStatus.Healthy);
     }
 
+    /// <summary>
+    ///     The broker stays up and only drops the connections of one service: the auto-delete queues of that service go
+    ///     away with them, and the supervisor declares them again, so commands to the service arrive again.
+    /// </summary>
+    [Fact]
+    public async Task ConnectionsLostWhileBrokerRuns_AutoDeleteQueuesAreDeclaredAgain()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+
+        await _broker.CloseVictimConnectionsAsync();
+
+        await TestHelpers.WaitForConditionAsync(async () =>
+        {
+            try
+            {
+                return (await RequestAsync(_peer, VictimCommand, "lost")).Id == "lost";
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }, Patience, TimeSpan.FromSeconds(1));
+        await AssertEverythingArrivesOnceAsync("after");
+    }
+
     /// <summary>The broker only goes away and comes back: MassTransit reconnects, no endpoint gives up.</summary>
     [Fact]
     public async Task BrokerStoppedAndStarted_EveryEndpointReceivesAgainAndNoneGaveUp()

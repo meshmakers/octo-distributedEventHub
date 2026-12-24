@@ -760,6 +760,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                 }
 
                 _brokerProblem = null;
+                await RestartLostQueuesAsync(cancellationToken).ConfigureAwait(false);
                 await StartPendingAsync(cancellationToken).ConfigureAwait(false);
                 pause = Problem == null ? InitialPause : Next(pause);
             }
@@ -882,6 +883,83 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         finally
         {
             host.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     A queue that goes away with its connection (auto-delete, exclusive, non-durable) is gone while the broker keeps
+    ///     running: when the listening connection is lost and recovered, Wolverine's consumer does not declare it again.
+    ///     Every round the supervisor looks for such a queue (a passive declare: a missing queue answers 404, an exclusive
+    ///     one owned by another connection 405) and restarts its endpoint, which declares queue and bindings again.
+    /// </summary>
+    private async Task RestartLostQueuesAsync(CancellationToken cancellationToken)
+    {
+        ListenerRegistration[] volatileQueues;
+        lock (_lock)
+        {
+            volatileQueues = _registrations
+                .Where(r => r.State == ListenerState.Running && r.Endpoint != null && !r.Disposed &&
+                            (r.Spec.AutoDelete || r.Spec.Exclusive || !r.Spec.Durable))
+                .ToArray();
+        }
+
+        foreach (var registration in volatileQueues)
+        {
+            if (await QueueExistsAsync(registration.Spec.QueueName, cancellationToken).ConfigureAwait(false) != false)
+            {
+                continue;
+            }
+
+            _logger.LogWarning("The queue {Queue} is gone while the broker runs (its connection was lost); declaring it again",
+                registration.Spec.QueueName);
+            try
+            {
+                await StopListenerAsync(registration, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _logger.LogDebug(e, "Stopping the receive endpoint {Queue} before its restart failed",
+                    registration.Spec.QueueName);
+            }
+
+            registration.State = ListenerState.Faulted;
+            await TryStartAsync(registration, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>True when the queue exists (also an exclusive one of another connection), false when it is gone, null when unknown.</summary>
+    internal async Task<bool?> QueueExistsAsync(string queueName, CancellationToken cancellationToken)
+    {
+        await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_probeConnection is not { IsOpen: true })
+            {
+                _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            await channel.QueueDeclarePassiveAsync(queueName, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (RabbitMQ.Client.Exceptions.OperationInterruptedException e)
+        {
+            return e.ShutdownReason?.ReplyCode switch
+            {
+                404 => false,
+                405 => true,
+                _ => null
+            };
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _logger.LogDebug(e, "Could not look for the queue {Queue}", queueName);
+            return null;
+        }
+        finally
+        {
+            _probeGate.Release();
         }
     }
 

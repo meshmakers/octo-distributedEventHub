@@ -56,6 +56,20 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
         await ControlAsync("close_all_connections", "refused login test");
     }
 
+    /// <summary>Closes every connection of the victim at the broker (as a dropped network does); logins stay accepted.</summary>
+    public async Task CloseVictimConnectionsAsync()
+    {
+        var listed = await _container.ExecAsync(["rabbitmqctl", "list_connections", "user", "pid", "--no-table-headers"]);
+        foreach (var line in listed.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var columns = line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (columns.Length == 2 && columns[0] == VictimUser)
+            {
+                await ControlAsync("close_connection", columns[1], "connection lost test");
+            }
+        }
+    }
+
     public Task AcceptVictimLoginsAsync() => ControlAsync("change_password", VictimUser, VictimPassword);
 
     public Task StopBrokerAsync() => _container.StopAsync();
