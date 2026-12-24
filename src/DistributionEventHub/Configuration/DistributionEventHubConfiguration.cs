@@ -187,8 +187,10 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         where TConsumer : class, IDistributedConsumer<TMessage>
         where TMessage : class
     {
-        AddEventConsumer<TConsumer, TMessage>(CacheCommon.ApplyInstancePrefix(InstancePrefix, destinationAddress),
-            durable: true, autoDelete: false, exclusive: false);
+        var prefixedAddress = CacheCommon.ApplyInstancePrefix(InstancePrefix, destinationAddress);
+        // bus.Send(message) without an address goes to this queue.
+        EndpointConvention.Map<TMessage>(new Uri($"queue:{prefixedAddress}"));
+        AddEventConsumer<TConsumer, TMessage>(prefixedAddress, durable: true, autoDelete: false, exclusive: false);
     }
 
     public void AddRoutedEventConsumer<TConsumer, TMessage>()

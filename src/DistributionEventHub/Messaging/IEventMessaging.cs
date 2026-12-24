@@ -10,6 +10,8 @@ internal interface IEventMessaging
     Task SendToExchangeAsync(string exchangeName, string exchangeType, string? routingKey, object message,
         CancellationToken cancellationToken);
 
+    Task SendToQueueAsync(string queueName, object message, CancellationToken cancellationToken);
+
     ListenerRegistration Register(ListenerSpec spec);
 
     Task RemoveAsync(ListenerRegistration registration, CancellationToken cancellationToken);

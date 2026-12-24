@@ -33,11 +33,21 @@ internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress se
     public async Task<Task> SendAsync<T>(Uri address, T message, CancellationToken? cancellationToken = null)
         where T : class
     {
-        // An address "queue:name" is sent to the exchange of that name, which the receive endpoint binds to its queue.
+        // An address "queue:name" is a queue of that name, "exchange:name" the exchange of that name.
         var endpointAddress = CacheCommon.ApplyInstancePrefixToUri(serviceAddress.InstancePrefix, address);
-        var exchangeName = endpointAddress.ToString()[(endpointAddress.ToString().IndexOf(':') + 1)..];
-        await events.SendToExchangeAsync(exchangeName, "fanout", null, message,
-            cancellationToken ?? CancellationToken.None).ConfigureAwait(false);
+        var text = endpointAddress.ToString();
+        var name = text[(text.IndexOf(':') + 1)..];
+        if (string.Equals(endpointAddress.Scheme, "exchange", StringComparison.OrdinalIgnoreCase))
+        {
+            await events.SendToExchangeAsync(name, "fanout", null, message,
+                cancellationToken ?? CancellationToken.None).ConfigureAwait(false);
+        }
+        else
+        {
+            await events.SendToQueueAsync(name, message, cancellationToken ?? CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+
         return Task.CompletedTask;
     }
 

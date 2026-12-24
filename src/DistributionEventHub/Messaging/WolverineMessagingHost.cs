@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -112,7 +113,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                         f.Password = factory.Password;
                         f.Ssl = factory.Ssl;
                         f.ClientProvidedName = factory.ClientProvidedName;
-                    }).DisableSystemRequestReplyQueueDeclaration();
+                    }).DisableSystemRequestReplyQueueDeclaration().DisableDeadLetterQueueing();
                 })
                 .Build();
 
@@ -257,9 +258,39 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         RabbitMqEndpoint endpoint = string.IsNullOrEmpty(routingKey)
             ? transport.Exchanges[exchangeName]
             : transport.Exchanges[exchangeName].Topics[routingKey];
-        PrepareSender(endpoint);
+        PrepareSender(endpoint, _runtime!);
         var bus = _host!.Services.GetRequiredService<IMessageBus>();
         await bus.EndpointFor(endpoint.Uri).SendAsync(message).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Sends a message to a queue by its name, as MassTransit's <c>queue:</c> address did: the queue, its
+    ///     same-named exchange and their binding are declared first, so a message sent before any consumer exists waits.
+    /// </summary>
+    public async Task SendToQueueAsync(string queueName, object message, CancellationToken cancellationToken)
+    {
+        await EnsureQueueAsync(queueName, cancellationToken).ConfigureAwait(false);
+        await SendToExchangeAsync(queueName, "fanout", null, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureQueueAsync(string queueName, CancellationToken cancellationToken)
+    {
+        var key = "queue:" + queueName;
+        if (_exchangesSeen.ContainsKey(key))
+        {
+            return;
+        }
+
+        await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueDeclareAsync(queueName, true, false, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.ExchangeDeclareAsync(queueName, "fanout", true, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueBindAsync(queueName, queueName, string.Empty, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        _exchangesSeen[key] = 0;
     }
 
     private IConnection? _probeConnection;
@@ -304,7 +335,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         return (runtime, transport);
     }
 
-    private static void PrepareSender(RabbitMqEndpoint endpoint)
+    private static void PrepareSender(RabbitMqEndpoint endpoint, IWolverineRuntime runtime)
     {
         if (endpoint.Role == EndpointRole.Application && endpoint.Mode == EndpointMode.Inline)
         {
@@ -314,6 +345,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         endpoint.IsExternallyOwned = true;
         endpoint.Mode = EndpointMode.Inline;
         endpoint.UseMassTransitInterop(i => i.UseSystemTextJsonForSerialization());
+        endpoint.Compile(runtime);
     }
 
     private async Task EnsureExchangeAsync(string exchangeName, string exchangeType, CancellationToken cancellationToken)
@@ -413,6 +445,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
             typeof(EventListenerHandler<>).MakeGenericType(spec.MessageType),
             spec.QueueName, spec.Handler, (Func<object, Exception, Task>)((message, _) => MoveToErrorQueueAsync(spec, message)),
             _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null)!;
+        queue.MessageType = spec.MessageType;
         queue.RegisterStickyMessageHandler(spec.MessageType, handler);
         _ = runtime;
         return queue;
@@ -443,7 +476,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         }
     }
 
-    /// <summary>Declares the queue (unless it is exclusive: that one belongs to the connection of its consumer), its exchanges and bindings.</summary>
+    /// <summary>Declares the queue, its exchanges and bindings (an exclusive queue on the connection Wolverine consumes on).</summary>
     private async Task DeclareTopologyAsync(ListenerSpec spec, CancellationToken cancellationToken)
     {
         await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -472,10 +505,40 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 
         if (spec.Exclusive)
         {
+            // An exclusive queue belongs to one connection: declare and bind it on the connection Wolverine consumes on.
+            await using var exclusiveChannel = await OpenListeningChannelAsync(cancellationToken).ConfigureAwait(false);
+            await DeclareQueueAndBindingsAsync(exclusiveChannel, spec, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        await channel.QueueDeclareAsync(spec.QueueName, spec.Durable, false, spec.AutoDelete,
+        await DeclareQueueAndBindingsAsync(channel, spec, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Opens a channel on the connection Wolverine consumes on. Wolverine keeps that connection internal and
+    ///     RabbitMQ binds an exclusive queue only on the connection that declared it, so it is read by reflection.
+    ///     The package version is pinned and the integration tests cover this path.
+    /// </summary>
+    private async Task<IChannel> OpenListeningChannelAsync(CancellationToken cancellationToken)
+    {
+        var transport = _transport ?? throw new InvalidOperationException("The event hub is not started.");
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var monitor = transport.GetType().GetProperty("ListeningConnection", flags)?.GetValue(transport)
+                      ?? throw new InvalidOperationException(
+                          "Wolverine's RabbitMQ listening connection is not available (changed in this Wolverine version?).");
+        var connection = monitor.GetType().GetProperty("Connection", flags)?.GetValue(monitor) as IConnection;
+        if (connection is not { IsOpen: true })
+        {
+            throw new InvalidOperationException("Wolverine's RabbitMQ listening connection is not open.");
+        }
+
+        return await connection.CreateChannelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task DeclareQueueAndBindingsAsync(IChannel channel, ListenerSpec spec,
+        CancellationToken cancellationToken)
+    {
+        await channel.QueueDeclareAsync(spec.QueueName, spec.Durable, spec.Exclusive, spec.AutoDelete,
             cancellationToken: cancellationToken).ConfigureAwait(false);
         if (spec.DeclareQueueExchange)
         {
