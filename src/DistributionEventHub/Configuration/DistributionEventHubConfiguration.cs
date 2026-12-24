@@ -1,6 +1,7 @@
 using MassTransit;
 using MassTransit.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -12,7 +13,8 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 ///     Basic configuration of the distribution event hub.
 /// </summary>
 
-internal class DistributionEventHubConfiguration(IServiceCollection serviceCollection)
+internal class DistributionEventHubConfiguration(IServiceCollection serviceCollection,
+    WolverineListenerRegistry listenerRegistry)
     : IDistributionEventHubConfiguration
 {
     private readonly ServiceCollectionBusConfigurator _busConfigurator = new(serviceCollection);
@@ -173,43 +175,47 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         where TConsumer : class, IDistributedConsumer<TMessage>
         where TMessage : class
     {
-        _busConfigurator
-            .AddConsumer<DistributedConsumer<TConsumer, TMessage>>().Endpoint(c =>
-            {
-                var baseEndpointName = string.Format(CacheCommon.ServiceEndpointPattern,
-                    UniqueServiceAddress + "-" + ServiceInstanceId);
-                c.Name = CacheCommon.ApplyInstancePrefix(InstancePrefix, baseEndpointName);
-                c.Temporary = true;
-            });
-        serviceCollection.AddScoped<TConsumer>();
+        // The service queue of this instance: {prefix}-octo::service::{address}-{instance id}, bound to the fanout
+        // exchange of the message type; not durable, deleted with the connection, exclusive to it.
+        var baseEndpointName = string.Format(CacheCommon.ServiceEndpointPattern,
+            UniqueServiceAddress + "-" + ServiceInstanceId);
+        var queueName = CacheCommon.ApplyInstancePrefix(InstancePrefix, baseEndpointName);
+        AddEventConsumer<TConsumer, TMessage>(queueName, durable: false, autoDelete: true, exclusive: true);
     }
-    
+
     public void AddRoutedEventConsumer<TConsumer, TMessage>(string destinationAddress)
         where TConsumer : class, IDistributedConsumer<TMessage>
         where TMessage : class
     {
-        var prefixedAddress = CacheCommon.ApplyInstancePrefix(InstancePrefix, destinationAddress);
-        EndpointConvention.Map<TMessage>(new Uri($"queue:{prefixedAddress}"));
-        // When explicit destination address is provided, don't use RoutedEventConsumerDefinition
-        // as it would override the endpoint name with a message-type-based name.
-        // Register the consumer directly with the explicit endpoint name instead.
-        _busConfigurator
-            .AddConsumer<DistributedConsumer<TConsumer, TMessage>>()
-            .Endpoint(c =>
-            {
-                c.Name = prefixedAddress;
-            });
-        serviceCollection.AddScoped<TConsumer>();
+        AddEventConsumer<TConsumer, TMessage>(CacheCommon.ApplyInstancePrefix(InstancePrefix, destinationAddress),
+            durable: true, autoDelete: false, exclusive: false);
     }
-
 
     public void AddRoutedEventConsumer<TConsumer, TMessage>()
         where TConsumer : class, IDistributedConsumer<TMessage>
         where TMessage : class
     {
-        _busConfigurator
-            .AddConsumer<DistributedConsumer<TConsumer, TMessage>,
-                RoutedEventConsumerDefinition<DistributedConsumer<TConsumer, TMessage>, TMessage>>();
+        var baseEndpointName = string.Format(CacheCommon.ServiceEndpointPattern, typeof(TMessage).FullName);
+        AddEventConsumer<TConsumer, TMessage>(CacheCommon.ApplyInstancePrefix(InstancePrefix, baseEndpointName),
+            durable: true, autoDelete: false, exclusive: false);
+    }
+
+    private void AddEventConsumer<TConsumer, TMessage>(string queueName, bool durable, bool autoDelete, bool exclusive)
+        where TConsumer : class, IDistributedConsumer<TMessage>
+        where TMessage : class
+    {
+        var messageExchange = MessageNaming.GetMessageExchangeName(InstancePrefix, typeof(TMessage));
+        listenerRegistry.Add(new ListenerSpec
+        {
+            QueueName = queueName,
+            MessageType = typeof(TMessage),
+            Durable = durable,
+            AutoDelete = autoDelete,
+            Exclusive = exclusive,
+            Bindings = messageExchange == queueName ? [] : [new ExchangeBinding(messageExchange, "fanout")],
+            Handler = (message, _) =>
+                EventConsumerInvoker.InvokeAsync<TConsumer, TMessage>(listenerRegistry.Services, (TMessage)message)
+        });
         serviceCollection.AddScoped<TConsumer>();
     }
 

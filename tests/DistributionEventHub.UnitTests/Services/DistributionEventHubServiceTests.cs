@@ -1,207 +1,135 @@
 using FluentAssertions;
 using MassTransit;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Moq;
 using Xunit;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.UnitTests.Services;
 
+/// <summary>Publishing and sending of events: the exchange names, the prefix and the routing key the event host gets.</summary>
 public class DistributionEventHubServiceTests
 {
-    private readonly Mock<IBus> _busMock;
-    private readonly Mock<IBroadcastServiceAddress> _serviceAddressMock;
-    private readonly Mock<ISendEndpoint> _sendEndpointMock;
+    private readonly Mock<IEventMessaging> _eventsMock = new();
     private readonly DistributionEventHubService _sut;
+
+    private (string Exchange, string Type, string? RoutingKey, object Message, CancellationToken Token)? _sent;
 
     public DistributionEventHubServiceTests()
     {
-        _busMock = new Mock<IBus>();
-        _serviceAddressMock = new Mock<IBroadcastServiceAddress>();
-        _sendEndpointMock = new Mock<ISendEndpoint>();
+        var serviceAddressMock = new Mock<IBroadcastServiceAddress>();
+        serviceAddressMock.Setup(s => s.InstancePrefix).Returns("test");
+        _eventsMock
+            .Setup(e => e.SendToExchangeAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(),
+                It.IsAny<object>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string?, object, CancellationToken>((exchange, type, key, message, token) =>
+                _sent = (exchange, type, key, message, token))
+            .Returns(Task.CompletedTask);
 
-        _serviceAddressMock.Setup(s => s.InstancePrefix).Returns("test");
-        _busMock.Setup(b => b.GetSendEndpoint(It.IsAny<Uri>()))
-            .ReturnsAsync(_sendEndpointMock.Object);
+        _sut = new DistributionEventHubService(new Mock<IBus>().Object, serviceAddressMock.Object,
+            _eventsMock.Object);
+    }
 
-        _sut = new DistributionEventHubService(_busMock.Object, _serviceAddressMock.Object);
+    [Fact]
+    public async Task PublishAsync_SendsToTheFanoutExchangeOfTheMessageType()
+    {
+        var message = new TestMessage { Data = "test" };
+
+        await _sut.PublishAsync(message);
+
+        _sent.Should().NotBeNull();
+        _sent!.Value.Exchange.Should().Be("test-" + typeof(TestMessage).Namespace + ":TestMessage");
+        _sent.Value.Type.Should().Be("fanout");
+        _sent.Value.RoutingKey.Should().BeNull();
+        _sent.Value.Message.Should().BeSameAs(message);
     }
 
     [Fact]
     public async Task SendAsync_AppliesInstancePrefixToAddress()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
-        var address = new Uri("queue:my-queue");
-        Uri? capturedUri = null;
+        await _sut.SendAsync(new Uri("queue:my-queue"), new TestMessage { Data = "test" });
 
-        _busMock
-            .Setup(b => b.GetSendEndpoint(It.IsAny<Uri>()))
-            .Callback<Uri>(uri => capturedUri = uri)
-            .ReturnsAsync(_sendEndpointMock.Object);
-
-        // Act
-        await _sut.SendAsync(address, message);
-
-        // Assert
-        capturedUri.Should().NotBeNull();
-        capturedUri!.ToString().Should().Contain("test-");
+        _sent!.Value.Exchange.Should().Be("test-my-queue");
+        _sent.Value.Type.Should().Be("fanout");
     }
 
     [Fact]
-    public async Task SendAsync_SendsMessageToEndpoint()
+    public async Task SendAsync_SendsMessage()
     {
-        // Arrange
         var message = new TestMessage { Data = "test" };
-        var address = new Uri("queue:my-queue");
 
-        // Act
-        await _sut.SendAsync(address, message);
+        await _sut.SendAsync(new Uri("queue:my-queue"), message);
 
-        // Assert
-        _sendEndpointMock.Verify(
-            e => e.Send(message, It.IsAny<CancellationToken>()),
-            Times.Once);
+        _sent!.Value.Message.Should().BeSameAs(message);
     }
 
     [Fact]
-    public async Task SendAsync_WithCancellationToken_PassesTokenToEndpoint()
+    public async Task SendAsync_WithCancellationToken_PassesTokenOn()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
-        var address = new Uri("queue:my-queue");
-        var cts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
 
-        // Act
-        await _sut.SendAsync(address, message, cts.Token);
+        await _sut.SendAsync(new Uri("queue:my-queue"), new TestMessage { Data = "test" }, cts.Token);
 
-        // Assert
-        _sendEndpointMock.Verify(
-            e => e.Send(message, cts.Token),
-            Times.Once);
+        _sent!.Value.Token.Should().Be(cts.Token);
     }
 
     [Fact]
     public async Task SendAsync_WithExchangeAddress_AppliesPrefixCorrectly()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
-        var address = new Uri("exchange:my-exchange?temporary=true");
-        Uri? capturedUri = null;
+        await _sut.SendAsync(new Uri("exchange:my-exchange?temporary=true"), new TestMessage { Data = "test" });
 
-        _busMock
-            .Setup(b => b.GetSendEndpoint(It.IsAny<Uri>()))
-            .Callback<Uri>(uri => capturedUri = uri)
-            .ReturnsAsync(_sendEndpointMock.Object);
-
-        // Act
-        await _sut.SendAsync(address, message);
-
-        // Assert
-        capturedUri.Should().NotBeNull();
-        capturedUri!.ToString().Should().StartWith("exchange:test-");
+        _sent!.Value.Exchange.Should().StartWith("test-my-exchange");
     }
 
     [Fact]
     public async Task SendAsync_WithQueueUri_AppliesCorrectPrefix()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
-        var address = new Uri("queue:processor-queue");
-        Uri? capturedUri = null;
+        await _sut.SendAsync(new Uri("queue:processor-queue"), new TestMessage { Data = "test" });
 
-        _busMock
-            .Setup(b => b.GetSendEndpoint(It.IsAny<Uri>()))
-            .Callback<Uri>(uri => capturedUri = uri)
-            .ReturnsAsync(_sendEndpointMock.Object);
-
-        // Act
-        await _sut.SendAsync(address, message);
-
-        // Assert
-        capturedUri.Should().NotBeNull();
-        capturedUri!.ToString().Should().Be("queue:test-processor-queue");
+        _sent!.Value.Exchange.Should().Be("test-processor-queue");
     }
 
     [Fact]
     public async Task SendAsync_ReturnsCompletedTask()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
-        var address = new Uri("queue:my-queue");
+        var result = await _sut.SendAsync(new Uri("queue:my-queue"), new TestMessage { Data = "test" });
 
-        _sendEndpointMock
-            .Setup(e => e.Send(message, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-
-        // Act
-        var result = await _sut.SendAsync(address, message);
-
-        // Assert
         result.Should().NotBeNull();
+        result.IsCompletedSuccessfully.Should().BeTrue();
     }
 
     [Fact]
     public async Task SendToExchangeAsync_AppliesInstancePrefixToExchangeName()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
-        Uri? capturedUri = null;
+        await _sut.SendToExchangeAsync("my-exchange", "routing.key", new TestMessage { Data = "test" });
 
-        _busMock
-            .Setup(b => b.GetSendEndpoint(It.IsAny<Uri>()))
-            .Callback<Uri>(uri => capturedUri = uri)
-            .ReturnsAsync(_sendEndpointMock.Object);
-
-        // Act
-        await _sut.SendToExchangeAsync("my-exchange", "routing.key", message);
-
-        // Assert
-        capturedUri.Should().NotBeNull();
-        capturedUri!.ToString().Should().Contain("test-my-exchange");
-        capturedUri.ToString().Should().Contain("type=topic");
+        _sent!.Value.Exchange.Should().Be("test-my-exchange");
+        _sent.Value.Type.Should().Be("topic");
     }
 
     [Fact]
-    public async Task SendToExchangeAsync_SetsRoutingKeyOnSendContext()
+    public async Task SendToExchangeAsync_SetsRoutingKey()
     {
-        // Arrange
-        var message = new TestMessage { Data = "test" };
+        await _sut.SendToExchangeAsync("my-exchange", "tenant.events", new TestMessage { Data = "test" });
 
-        _sendEndpointMock
-            .Setup(e => e.Send(message, It.IsAny<IPipe<SendContext<TestMessage>>>(),
-                It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-
-        // Act
-        await _sut.SendToExchangeAsync("my-exchange", "tenant.events", message);
-
-        // Assert
-        _sendEndpointMock.Verify(
-            e => e.Send(message, It.IsAny<IPipe<SendContext<TestMessage>>>(),
-                It.IsAny<CancellationToken>()),
-            Times.Once);
+        _sent!.Value.RoutingKey.Should().Be("tenant.events");
     }
 
     [Fact]
     public async Task SendToExchangeAsync_AwaitsTheSendOperation()
     {
-        // Arrange: Verify the method properly awaits the send (returns Task, not Task<Task>)
-        var message = new TestMessage { Data = "test" };
         var sendCompleted = false;
-
-        _sendEndpointMock
-            .Setup(e => e.Send(message, It.IsAny<IPipe<SendContext<TestMessage>>>(),
-                It.IsAny<CancellationToken>()))
+        _eventsMock
+            .Setup(e => e.SendToExchangeAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(),
+                It.IsAny<object>(), It.IsAny<CancellationToken>()))
             .Returns(async () =>
             {
                 await Task.Delay(10);
                 sendCompleted = true;
             });
 
-        // Act
-        await _sut.SendToExchangeAsync("my-exchange", "key", message);
+        await _sut.SendToExchangeAsync("my-exchange", "key", new TestMessage { Data = "test" });
 
-        // Assert: Send should have completed because we properly await it
         sendCompleted.Should().BeTrue();
     }
 }

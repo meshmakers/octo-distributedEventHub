@@ -3,6 +3,7 @@ using Meshmakers.Octo.Common.DistributionEventHub;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.DependencyInjection;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas.Defaults;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
@@ -58,7 +59,8 @@ public static class ServiceCollectionExtensions
     {
         services.AddOptions();
 
-        var configuration = new DistributionEventHubConfiguration(services);
+        var listenerRegistry = new WolverineListenerRegistry();
+        var configuration = new DistributionEventHubConfiguration(services, listenerRegistry);
 
         // Check if the instance prefix is set in the options
         var serviceProvider = services.BuildServiceProvider();
@@ -89,6 +91,19 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IBroadcastServiceAddress>(_ =>
             new BroadcastServiceAddress(configuration.UniqueServiceAddress, configuration.InstancePrefix));
         services.AddTransient<IEventHubControl, EventHubControl>();
+
+        // Broadcast and routed events run on Wolverine in a host of their own (AB#11755); commands and the recurring
+        // scheduler stay on MassTransit. The health check has no "ready" tag and reports Degraded, like the one of
+        // the MassTransit endpoints: a broker outage must not make a service unready or restart it.
+        services.AddSingleton(listenerRegistry);
+        services.AddSingleton<WolverineMessagingHost>();
+        services.AddSingleton<IEventMessaging>(sp => sp.GetRequiredService<WolverineMessagingHost>());
+        services.AddHealthChecks().AddCheck<WolverineMessagingHealthCheck>(WolverineMessagingHealthCheck.Name,
+            HealthStatus.Degraded, ["eventhub"]);
+        if (configuration.AutomaticallyStartBusDuringStartup)
+        {
+            services.AddHostedService<WolverineMessagingHostedService>();
+        }
 
         // Receive endpoints that MassTransit gave up are restarted in the process. The health check has no "ready"
         // tag and reports Degraded: a broker outage must not make a service unready or restart it.

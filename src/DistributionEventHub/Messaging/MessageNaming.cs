@@ -1,0 +1,45 @@
+using System.Collections.Concurrent;
+
+namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+
+/// <summary>
+///     Names of the exchanges and URNs that old (MassTransit) and new (Wolverine) instances share on one broker.
+///     They derive from the CLR namespace and type name and must never change: a renamed name is a new wire.
+/// </summary>
+internal static class MessageNaming
+{
+    private static readonly ConcurrentDictionary<Type, string> EntityNames = new();
+
+    /// <summary>The name of a message type as the exchange and URN carry it: <c>Namespace:Type</c> (nested: <c>Outer+Inner</c>).</summary>
+    internal static string GetEntityName(Type messageType)
+    {
+        return EntityNames.GetOrAdd(messageType, static type =>
+        {
+            if (type.IsGenericType)
+            {
+                throw new NotSupportedException(
+                    $"The generic message type {type} is not supported on the event endpoints; use a plain message type.");
+            }
+
+            var name = type.Name;
+            for (var outer = type.DeclaringType; outer != null; outer = outer.DeclaringType)
+            {
+                name = outer.Name + "+" + name;
+            }
+
+            return string.IsNullOrEmpty(type.Namespace) ? name : type.Namespace + ":" + name;
+        });
+    }
+
+    /// <summary>The fanout exchange of a message type, with the instance prefix.</summary>
+    internal static string GetMessageExchangeName(string instancePrefix, Type messageType)
+    {
+        return CacheCommon.ApplyInstancePrefix(instancePrefix, GetEntityName(messageType));
+    }
+
+    /// <summary>The dead-letter queue (and exchange) of a receive endpoint, as MassTransit names it.</summary>
+    internal static string GetErrorQueueName(string queueName)
+    {
+        return queueName + "_error";
+    }
+}

@@ -57,7 +57,8 @@ public class CommandSendOptionsUnitTests
     {
         var address = new Mock<IBroadcastServiceAddress>();
         address.Setup(a => a.InstancePrefix).Returns("test");
-        var sut = new DistributionEventHubService(new Mock<IBus>().Object, address.Object);
+        var sut = new DistributionEventHubService(new Mock<IBus>().Object, address.Object,
+            new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object);
 
         var act = () => sut.GetCommandResponseAsync<object, object>("cmd", new object(), (CommandSendOptions)null!,
             TestContext.Current.CancellationToken);

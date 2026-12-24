@@ -1,8 +1,10 @@
 using MassTransit;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 
-internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress serviceAddress)
+internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress serviceAddress,
+    IEventMessaging events)
     : IDistributionEventHubService
 {
     public async Task ScheduleRecurringSendAsync<T>(T message, string destinationQueueAddress,
@@ -23,27 +25,27 @@ internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress se
 
     public async Task PublishAsync<T>(T message, CancellationToken? cancellationToken = null) where T : class
     {
-        var prefixedExchangeName = bus.Topology.Message<T>().EntityNameFormatter.FormatEntityName();
-        var exchangeUri = new Uri($"exchange:{prefixedExchangeName}");
-        var endpoint = await bus.GetSendEndpoint(exchangeUri).ConfigureAwait(false);
-        await endpoint.Send(message, cancellationToken ?? CancellationToken.None).ConfigureAwait(false);
+        var exchangeName = MessageNaming.GetMessageExchangeName(serviceAddress.InstancePrefix, typeof(T));
+        await events.SendToExchangeAsync(exchangeName, "fanout", null, message,
+            cancellationToken ?? CancellationToken.None).ConfigureAwait(false);
     }
 
     public async Task<Task> SendAsync<T>(Uri address, T message, CancellationToken? cancellationToken = null)
         where T : class
     {
+        // An address "queue:name" is sent to the exchange of that name, which the receive endpoint binds to its queue.
         var endpointAddress = CacheCommon.ApplyInstancePrefixToUri(serviceAddress.InstancePrefix, address);
-        var endpoint = await bus.GetSendEndpoint(endpointAddress).ConfigureAwait(false);
-        return endpoint.Send(message, cancellationToken ?? CancellationToken.None);
+        var exchangeName = endpointAddress.ToString()[(endpointAddress.ToString().IndexOf(':') + 1)..];
+        await events.SendToExchangeAsync(exchangeName, "fanout", null, message,
+            cancellationToken ?? CancellationToken.None).ConfigureAwait(false);
+        return Task.CompletedTask;
     }
 
     public async Task SendToExchangeAsync<T>(string exchangeName, string routingKey, T message,
         CancellationToken? cancellationToken = null) where T : class
     {
         var prefixedExchangeName = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, exchangeName);
-        var exchangeUri = new Uri($"exchange:{prefixedExchangeName}?type=topic");
-        var endpoint = await bus.GetSendEndpoint(exchangeUri).ConfigureAwait(false);
-        await endpoint.Send(message, context => { context.SetRoutingKey(routingKey); },
+        await events.SendToExchangeAsync(prefixedExchangeName, "topic", routingKey, message,
             cancellationToken ?? CancellationToken.None).ConfigureAwait(false);
     }
 

@@ -1,5 +1,6 @@
 using MassTransit;
 using MassTransit.RabbitMqTransport;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -9,122 +10,81 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// <summary>
 ///     Represents the event hub control
 /// </summary>
-internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress serviceAddress,
+internal class EventHubControl(IBusControl busControl, IEventMessaging events, IBroadcastServiceAddress serviceAddress,
     ILogger<EventHubControl> logger, IOptions<RabbitMqTransportOptions> transportOptions,
     ILoggerFactory loggerFactory, EndpointRecoverySupervisor? recovery = null) : IEventHubControl
 {
-    public Task StartAsync(CancellationToken cancellationToken = default)
+    public async Task StartAsync(CancellationToken cancellationToken = default)
     {
-        return busControl.StartAsync(cancellationToken);
+        await busControl.StartAsync(cancellationToken).ConfigureAwait(false);
+        await events.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public Task StopAsync(CancellationToken cancellationToken = default)
+    public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        return busControl.StopAsync(cancellationToken);
+        try
+        {
+            await events.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await busControl.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(string destinationAddress, Func<TMessage, Task> handler)
         where TMessage : class
     {
-        var prefixedDestinationAddress = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, destinationAddress);
-
-        var handle = busControl.ConnectReceiveEndpoint(prefixedDestinationAddress,
-            e =>
-            {
-                e.Handler<TMessage>(async consumeContext =>
-                {
-                    await handler(consumeContext.Message).ConfigureAwait(false);
-                });
-            });
-
-        return new EndpointHandle(handle, null, recovery);
+        var queueName = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, destinationAddress);
+        return RegisterEvent<TMessage>(queueName, durable: true, autoDelete: false, exclusive: false,
+            consumeTopology: true, routing: null, handler: (message, _) => handler(message));
     }
-    
+
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(string destinationAddress,
         Func<TMessage, RoutedEventDeliveryContext, Task> handler, RoutedEventConsumerOptions options)
         where TMessage : class
     {
         options.Validate();
 
-        var prefixedDestinationAddress = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, destinationAddress);
+        var queueName = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, destinationAddress);
         var coalescer = options.CoalescePendingMessages ? new PendingMessageCoalescer() : null;
 
-        var handle = busControl.ConnectReceiveEndpoint(prefixedDestinationAddress,
-            e =>
+        // Consumer-side settings only — no queue arguments, so an existing durable queue is reused
+        // as declared (AB#5709: redeclaring it with x-max-length etc. would fail with
+        // PRECONDITION_FAILED, and the producer side declares it as well).
+        return RegisterEvent<TMessage>(queueName, durable: true, autoDelete: false, exclusive: false,
+            consumeTopology: true, routing: null,
+            handler: async (message, cancellationToken) =>
             {
-                // Consumer-side settings only — no queue arguments, so an existing durable queue is reused
-                // as declared (AB#5709: redeclaring it with x-max-length etc. would fail with
-                // PRECONDITION_FAILED, and the producer side declares it as well).
-                if (options.EffectivePrefetchCount is { } prefetchCount &&
-                    e is IRabbitMqReceiveEndpointConfigurator rabbitConfigurator)
+                var deliveryContext = RoutedEventDeliveryContext.None;
+                if (coalescer != null)
                 {
-                    rabbitConfigurator.PrefetchCount = prefetchCount;
-                }
-
-                if (options.EffectiveConcurrentMessageLimit is { } concurrentMessageLimit)
-                {
-                    e.ConcurrentMessageLimit = concurrentMessageLimit;
-                }
-
-                e.Handler<TMessage>(async consumeContext =>
-                {
-                    var deliveryContext = RoutedEventDeliveryContext.None;
-                    if (coalescer != null)
+                    var decision = await coalescer
+                        .DecideAsync(() => events.GetPendingMessageCountAsync(queueName, cancellationToken))
+                        .ConfigureAwait(false);
+                    if (decision == null)
                     {
-                        var decision = await coalescer
-                            .DecideAsync(() => GetPendingMessageCountAsync(consumeContext))
-                            .ConfigureAwait(false);
-                        if (decision == null)
-                        {
-                            // Superseded by a newer message already waiting in the queue: acknowledge only.
-                            return;
-                        }
-
-                        deliveryContext = decision;
+                        // Superseded by a newer message already waiting in the queue: acknowledge only.
+                        return;
                     }
 
-                    await handler(consumeContext.Message, deliveryContext).ConfigureAwait(false);
-                });
-            });
+                    deliveryContext = decision;
+                }
 
-        return new EndpointHandle(handle, null, recovery);
-    }
-
-    /// <summary>
-    ///     Ready messages waiting behind the current delivery, from a passive declare of the consumed queue on
-    ///     the consuming channel. <c>null</c> when the transport is not RabbitMQ.
-    /// </summary>
-    private static async Task<uint?> GetPendingMessageCountAsync(ConsumeContext consumeContext)
-    {
-        var receiveContext = consumeContext.ReceiveContext;
-        if (!receiveContext.TryGetPayload<ChannelContext>(out var channelContext) ||
-            !receiveContext.TryGetPayload<ReceiveSettings>(out var receiveSettings))
-        {
-            return null;
-        }
-
-        var declareOk = await channelContext
-            .QueueDeclarePassive(receiveSettings.QueueName, consumeContext.CancellationToken)
-            .ConfigureAwait(false);
-        return declareOk.MessageCount;
+                await handler(message, deliveryContext).ConfigureAwait(false);
+            },
+            prefetchCount: options.EffectivePrefetchCount,
+            concurrentMessageLimit: options.EffectiveConcurrentMessageLimit);
     }
 
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(Func<TMessage, Task> handler)
         where TMessage : class
     {
-        var queueName = busControl.Topology.Message<TMessage>().EntityNameFormatter.FormatEntityName();
-        var handle = busControl.ConnectReceiveEndpoint(queueName,
-            e =>
-            {
-                e.Handler<TMessage>(async consumeContext =>
-                {
-                    await handler(consumeContext.Message).ConfigureAwait(false);
-                });
-            });
-    
-        return new EndpointHandle(handle, null, recovery);
+        var queueName = MessageNaming.GetMessageExchangeName(serviceAddress.InstancePrefix, typeof(TMessage));
+        return RegisterEvent<TMessage>(queueName, durable: true, autoDelete: false, exclusive: false,
+            consumeTopology: true, routing: null, handler: (message, _) => handler(message));
     }
-    
+
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(string exchangeName, string routingKey,
         Func<TMessage, Task> handler) where TMessage : class
     {
@@ -141,30 +101,41 @@ internal class EventHubControl(IBusControl busControl, IBroadcastServiceAddress 
                 nameof(routingKey));
         }
 
-        var handle = busControl.ConnectReceiveEndpoint(queueName,
-            e =>
-            {
-                e.ConfigureConsumeTopology = false;
+        return RegisterEvent<TMessage>(queueName, durable: false, autoDelete: true, exclusive: true,
+            consumeTopology: false, routing: new ExchangeBinding(prefixedExchangeName, "topic", routingKey),
+            handler: (message, _) => handler(message));
+    }
 
-                if (e is IRabbitMqReceiveEndpointConfigurator rabbitConfigurator)
-                {
-                    rabbitConfigurator.AutoDelete = true;
-                    rabbitConfigurator.Durable = false;
+    private EndpointHandle RegisterEvent<TMessage>(string queueName, bool durable, bool autoDelete, bool exclusive,
+        bool consumeTopology, ExchangeBinding? routing, Func<TMessage, CancellationToken, Task> handler,
+        int? prefetchCount = null, int? concurrentMessageLimit = null)
+        where TMessage : class
+    {
+        var bindings = new List<ExchangeBinding>();
+        var messageExchange = MessageNaming.GetMessageExchangeName(serviceAddress.InstancePrefix, typeof(TMessage));
+        if (consumeTopology && messageExchange != queueName)
+        {
+            bindings.Add(new ExchangeBinding(messageExchange, "fanout"));
+        }
 
-                    rabbitConfigurator.Bind(prefixedExchangeName, bindConfig =>
-                    {
-                        bindConfig.RoutingKey = routingKey;
-                        bindConfig.ExchangeType = "topic";
-                    });
-                }
+        if (routing != null)
+        {
+            bindings.Add(routing);
+        }
 
-                e.Handler<TMessage>(async consumeContext =>
-                {
-                    await handler(consumeContext.Message).ConfigureAwait(false);
-                });
-            });
-
-        return new EndpointHandle(handle, null, recovery);
+        var registration = events.Register(new ListenerSpec
+        {
+            QueueName = queueName,
+            MessageType = typeof(TMessage),
+            Durable = durable,
+            AutoDelete = autoDelete,
+            Exclusive = exclusive,
+            PrefetchCount = prefetchCount,
+            ConcurrentMessageLimit = concurrentMessageLimit,
+            Bindings = bindings,
+            Handler = (message, cancellationToken) => handler((TMessage)message, cancellationToken)
+        });
+        return new EndpointHandle(events, registration);
     }
 
     public EndpointHandle RegisterCommandConsumer<TMessage>(string commandName, ExecuteCommandHandler<TMessage> handler)

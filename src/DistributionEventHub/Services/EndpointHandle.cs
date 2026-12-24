@@ -1,4 +1,5 @@
 using MassTransit;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 
@@ -10,7 +11,9 @@ public class EndpointHandle : IAsyncDisposable
 {
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(30);
 
-    private readonly HostReceiveEndpointHandle _handle;
+    private readonly HostReceiveEndpointHandle? _handle;
+    private readonly IEventMessaging? _events;
+    private readonly ListenerRegistration? _registration;
     private readonly IAsyncDisposable? _companion;
     private readonly EndpointRecoverySupervisor? _recovery;
 
@@ -20,6 +23,13 @@ public class EndpointHandle : IAsyncDisposable
     /// <param name="handle">Handle to the endpoint</param>
     public EndpointHandle(HostReceiveEndpointHandle handle) : this(handle, null)
     {
+    }
+
+    /// <summary>A receive endpoint of the event host (Wolverine).</summary>
+    internal EndpointHandle(IEventMessaging events, ListenerRegistration registration)
+    {
+        _events = events;
+        _registration = registration;
     }
 
     /// <summary>
@@ -44,7 +54,13 @@ public class EndpointHandle : IAsyncDisposable
     /// <param name="cancellationToken">Cancels the wait (not the endpoint)</param>
     public async Task WaitUntilReadyAsync(CancellationToken cancellationToken = default)
     {
-        await _handle.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (_registration != null)
+        {
+            await _events!.WaitUntilReadyAsync(_registration, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await _handle!.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -53,8 +69,14 @@ public class EndpointHandle : IAsyncDisposable
         using var cts = new CancellationTokenSource(StopTimeout);
         try
         {
+            if (_registration != null)
+            {
+                await _events!.RemoveAsync(_registration, cts.Token).ConfigureAwait(false);
+                return;
+            }
+
             await ForgetRecoveryAsync(cts.Token).ConfigureAwait(false);
-            await _handle.StopAsync(cts.Token).ConfigureAwait(false);
+            await _handle!.StopAsync(cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -79,7 +101,7 @@ public class EndpointHandle : IAsyncDisposable
 
         try
         {
-            await _recovery.ForgetAsync(_handle.ReceiveEndpoint, cancellationToken).ConfigureAwait(false);
+            await _recovery.ForgetAsync(_handle!.ReceiveEndpoint, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
