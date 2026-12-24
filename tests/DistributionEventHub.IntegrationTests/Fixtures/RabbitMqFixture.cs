@@ -45,6 +45,65 @@ public class RabbitMqFixture : IAsyncLifetime
         return stdout + stderr;
     }
 
+    /// <summary>
+    ///     The exchanges, queues and bindings of the broker whose name starts with <paramref name="prefix" /> (a binding:
+    ///     its source or destination does), one line each with every flag and argument, sorted. The lines name the
+    ///     prefix as given: normalise it to compare two prefixes.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> DumpTopologyAsync(string prefix)
+    {
+        var lines = new List<string>();
+        foreach (var row in await ListAsync("list_exchanges", "name", "type", "durable", "auto_delete", "internal", "arguments"))
+        {
+            if (Text(row, "name").StartsWith(prefix, StringComparison.Ordinal))
+            {
+                lines.Add($"exchange {Text(row, "name")} type={Text(row, "type")} durable={Text(row, "durable")} " +
+                          $"auto_delete={Text(row, "auto_delete")} internal={Text(row, "internal")} args={Text(row, "arguments")}");
+            }
+        }
+
+        foreach (var row in await ListAsync("list_queues", "name", "durable", "auto_delete", "exclusive", "arguments"))
+        {
+            if (Text(row, "name").StartsWith(prefix, StringComparison.Ordinal))
+            {
+                lines.Add($"queue {Text(row, "name")} durable={Text(row, "durable")} auto_delete={Text(row, "auto_delete")} " +
+                          $"exclusive={Text(row, "exclusive")} args={Text(row, "arguments")}");
+            }
+        }
+
+        foreach (var row in await ListAsync("list_bindings", "source_name", "destination_name", "destination_kind",
+                     "routing_key", "arguments"))
+        {
+            if (Text(row, "source_name").StartsWith(prefix, StringComparison.Ordinal) ||
+                Text(row, "destination_name").StartsWith(prefix, StringComparison.Ordinal))
+            {
+                lines.Add($"binding {Text(row, "source_name")} -> {Text(row, "destination_kind")} " +
+                          $"{Text(row, "destination_name")} key='{Text(row, "routing_key")}' args={Text(row, "arguments")}");
+            }
+        }
+
+        lines.Sort(StringComparer.Ordinal);
+        return lines;
+    }
+
+    private async Task<IReadOnlyList<System.Text.Json.JsonElement>> ListAsync(string command, params string[] columns)
+    {
+        var result = await _container.ExecAsync(["rabbitmqctl", command, "--formatter", "json", .. columns]);
+        var start = result.Stdout.IndexOf('[');
+        if (result.ExitCode != 0 || start < 0)
+        {
+            throw new InvalidOperationException($"'rabbitmqctl {command}' failed ({result.ExitCode}): {result.Stderr}");
+        }
+
+        return System.Text.Json.JsonDocument.Parse(result.Stdout[start..]).RootElement.EnumerateArray()
+            .Select(e => e.Clone()).ToList();
+    }
+
+    private static string Text(System.Text.Json.JsonElement row, string name) =>
+        row.TryGetProperty(name, out var value)
+            ? value.ValueKind == System.Text.Json.JsonValueKind.String ? value.GetString()! : value.GetRawText()
+            : string.Empty;
+
     public async ValueTask InitializeAsync()
     {
         await _container.StartAsync();

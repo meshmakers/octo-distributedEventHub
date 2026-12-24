@@ -4,6 +4,7 @@ using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -95,11 +96,20 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await _broker.RefuseVictimLoginsAsync();
         await WaitUntilEveryEndpointGaveUpAsync();
         var refusedBefore = await _broker.CountRefusedLoginsAsync();
+        var host = _victim.GetRequiredService<WolverineMessagingHost>();
+        var hostRefusedBefore = host.RefusedLogins;
         await SendTickAsync("queued");
         var queuesAfterSend = await _broker.ListQueuesAsync();
         await TestHelpers.WaitForCondition(() => _victimLog.Count("Broker login still fails") >= 2, Patience);
-        (await _broker.CountRefusedLoginsAsync() - refusedBefore).Should().BeLessThanOrEqualTo(6,
-            "a round costs one login per supervisor (bus and event host), whatever the number of endpoints");
+        // Per supervisor: the event host counts its own refused logins; the bus supervisor is everything else the
+        // broker refused. Each keeps the bound of 3 the single bus had before the migration.
+        var brokerRefused = await _broker.CountRefusedLoginsAsync() - refusedBefore;
+        var hostRefused = host.RefusedLogins - hostRefusedBefore;
+        hostRefused.Should().BeLessThanOrEqualTo(3,
+            "the event host costs one login per round, whatever the number of endpoints");
+        (brokerRefused - hostRefused).Should().BeLessThanOrEqualTo(3,
+            "the bus supervisor costs one login per round, whatever the number of endpoints (broker total " +
+            brokerRefused + ", event host " + hostRefused + ")");
         await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
         var faulted = await CheckVictimHealthAsync();
         faulted.Status.Should().Be(HealthStatus.Degraded);

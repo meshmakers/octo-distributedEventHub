@@ -20,6 +20,9 @@ internal sealed class ListenerSpec
 
     public bool Exclusive { get; init; }
 
+    /// <summary>The queue is deleted after it was unused for this long (<c>x-expires</c>), as MassTransit's temporary endpoints.</summary>
+    public TimeSpan? ExpiresAfter { get; init; }
+
     public int? PrefetchCount { get; init; }
 
     public int? ConcurrentMessageLimit { get; init; }

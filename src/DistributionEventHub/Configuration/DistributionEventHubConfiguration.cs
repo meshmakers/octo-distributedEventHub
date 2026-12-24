@@ -176,11 +176,12 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         where TMessage : class
     {
         // The service queue of this instance: {prefix}-octo::service::{address}-{instance id}, bound to the fanout
-        // exchange of the message type; not durable, deleted with the connection, exclusive to it.
+        // exchange of the message type; not durable, exclusive to the connection (deleted with it), expires after 60 s unused (x-expires), as MassTransit declares it.
         var baseEndpointName = string.Format(CacheCommon.ServiceEndpointPattern,
             UniqueServiceAddress + "-" + ServiceInstanceId);
         var queueName = CacheCommon.ApplyInstancePrefix(InstancePrefix, baseEndpointName);
-        AddEventConsumer<TConsumer, TMessage>(queueName, durable: false, autoDelete: true, exclusive: true);
+        AddEventConsumer<TConsumer, TMessage>(queueName, durable: false, autoDelete: false, exclusive: true,
+            expiresAfter: TimeSpan.FromSeconds(60));
     }
 
     public void AddRoutedEventConsumer<TConsumer, TMessage>(string destinationAddress)
@@ -202,7 +203,8 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
             durable: true, autoDelete: false, exclusive: false);
     }
 
-    private void AddEventConsumer<TConsumer, TMessage>(string queueName, bool durable, bool autoDelete, bool exclusive)
+    private void AddEventConsumer<TConsumer, TMessage>(string queueName, bool durable, bool autoDelete, bool exclusive,
+        TimeSpan? expiresAfter = null)
         where TConsumer : class, IDistributedConsumer<TMessage>
         where TMessage : class
     {
@@ -214,6 +216,7 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
             Durable = durable,
             AutoDelete = autoDelete,
             Exclusive = exclusive,
+            ExpiresAfter = expiresAfter,
             Bindings = messageExchange == queueName ? [] : [new ExchangeBinding(messageExchange, "fanout")],
             Handler = (message, _) =>
                 EventConsumerInvoker.InvokeAsync<TConsumer, TMessage>(listenerRegistry.Services, (TMessage)message)

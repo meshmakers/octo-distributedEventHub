@@ -28,8 +28,17 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
     internal static readonly TimeSpan InitialPause = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan MaximumPause = TimeSpan.FromSeconds(60);
 
-    /// <summary>How long a send is tried again while the broker or the connection is away.</summary>
-    internal static readonly TimeSpan SendRetryWindow = TimeSpan.FromSeconds(60);
+    /// <summary>
+    ///     How often and how long apart a send is tried again while the broker or the connection is away. MassTransit 8.5.12
+    ///     did the same in our configuration (nothing overrides it): <c>RabbitMqSendTransportContext.Send</c> runs the send
+    ///     through <c>HostConfigurationRetryExtensions.Retry</c> with the host's send retry policy
+    ///     <c>Exponential(1000, 3 s, 30 s, 3 s)</c> (<c>RabbitMqHostConfiguration</c> constructor) and the caller's
+    ///     cancellation token; the event hub passes none unless the caller does. So a send waits for the broker for up to
+    ///     1000 attempts (hours), and ends earlier only by the caller's token or an authentication failure.
+    /// </summary>
+    internal const int SendRetryAttempts = 1000;
+
+    internal static readonly TimeSpan SendRetryMaximumPause = TimeSpan.FromSeconds(30);
 
     private readonly IOptions<RabbitMqTransportOptions> _transportOptions;
     private readonly ILoggerFactory _loggerFactory;
@@ -291,13 +300,14 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 
     /// <summary>
     ///     Sends a message to an exchange (for a topic exchange with a routing key). It returns when the broker took it. While
-    ///     the broker is away or the connection recovers it tries again for <see cref="SendRetryWindow" />, as the publish of
-    ///     earlier versions waited for the bus to reconnect; then the last error is thrown.
+    ///     the broker is away or the connection recovers it tries again up to <see cref="SendRetryAttempts" /> times with a
+    ///     growing pause (at most <see cref="SendRetryMaximumPause" />), as the publish of earlier versions did; the caller's
+    ///     cancellation token ends it, a refused login is thrown at once.
     /// </summary>
     public async Task SendToExchangeAsync(string exchangeName, string exchangeType, string? routingKey,
         object message, CancellationToken cancellationToken)
     {
-        var started = Stopwatch.StartNew();
+        var attempt = 0;
         var pause = TimeSpan.FromMilliseconds(500);
         while (true)
         {
@@ -307,13 +317,14 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
                     .ConfigureAwait(false);
                 return;
             }
-            catch (Exception e) when (e is not (OperationCanceledException or ArgumentException or NotSupportedException)
-                                      && started.Elapsed + pause < SendRetryWindow
+            catch (Exception e) when (e is not (OperationCanceledException or ArgumentException or NotSupportedException
+                                          or RabbitMQ.Client.Exceptions.AuthenticationFailureException)
+                                      && ++attempt < SendRetryAttempts
                                       && !cancellationToken.IsCancellationRequested)
             {
                 _logger.LogDebug(e, "Sending to {Exchange} failed; trying again in {Pause}", exchangeName, pause);
                 await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
-                pause = TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, TimeSpan.FromSeconds(5).Ticks));
+                pause = TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, SendRetryMaximumPause.Ticks));
             }
         }
     }
@@ -440,10 +451,26 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         _exchangesSeen[exchangeName] = 0;
     }
 
-    private Task<IConnection> CreateConnectionAsync(CancellationToken cancellationToken)
+    private int _refusedLogins;
+
+    /// <summary>
+    ///     How many logins this host's own connections (supervisor probe, topology, send) were refused so far. Wolverine's
+    ///     own connections are not counted, so a test can tell the logins of this supervisor from all others.
+    /// </summary>
+    internal int RefusedLogins => Volatile.Read(ref _refusedLogins);
+
+    private async Task<IConnection> CreateConnectionAsync(CancellationToken cancellationToken)
     {
         var factory = BrokerConnectionFactory.Create(_transportOptions.Value, "octo-eventhub-topology");
-        return factory.CreateConnectionAsync(cancellationToken);
+        try
+        {
+            return await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (IsLoginRefused(e))
+        {
+            Interlocked.Increment(ref _refusedLogins);
+            throw;
+        }
     }
 
     private async Task StartPendingAsync(CancellationToken cancellationToken)
@@ -517,15 +544,24 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         queue.IsListener = true;
         if (spec.Exclusive)
         {
-            if (spec.DeclareQueueExchange)
+            if (spec.ExpiresAfter is { } expires)
             {
-                queue.BindExchange(spec.QueueName, string.Empty);
+                queue.Arguments["x-expires"] = (long)expires.TotalMilliseconds;
             }
 
-            foreach (var binding in spec.Bindings)
+            if (spec.DeclareQueueExchange)
             {
-                transport.Exchanges[binding.ExchangeName].IsExternallyOwned = true;
-                queue.BindExchange(binding.ExchangeName, binding.RoutingKey);
+                // Declared (and bound to the exchanges of the message) by DeclareTopologyAsync.
+                transport.Exchanges[spec.QueueName].IsExternallyOwned = true;
+                queue.BindExchange(spec.QueueName, string.Empty);
+            }
+            else
+            {
+                foreach (var binding in spec.Bindings)
+                {
+                    transport.Exchanges[binding.ExchangeName].IsExternallyOwned = true;
+                    queue.BindExchange(binding.ExchangeName, binding.RoutingKey);
+                }
             }
         }
 
@@ -550,8 +586,31 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         return queue;
     }
 
+    /// <summary>The error queue exists after the first fault, as MassTransit declares it when it moves a message there.</summary>
+    private async Task EnsureErrorQueueAsync(string errorQueue, CancellationToken cancellationToken)
+    {
+        var key = "error:" + errorQueue;
+        if (_exchangesSeen.ContainsKey(key))
+        {
+            return;
+        }
+
+        await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.ExchangeDeclareAsync(errorQueue, "fanout", true, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueDeclareAsync(errorQueue, true, false, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueBindAsync(errorQueue, errorQueue, string.Empty, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        _exchangesSeen[key] = 0;
+    }
+
     private async Task MoveToErrorQueueAsync(ListenerSpec spec, object message)
     {
+        await EnsureErrorQueueAsync(MessageNaming.GetErrorQueueName(spec.QueueName), CancellationToken.None)
+            .ConfigureAwait(false);
         await SendToExchangeAsync(MessageNaming.GetErrorQueueName(spec.QueueName), "fanout", null, message,
             CancellationToken.None).ConfigureAwait(false);
     }
@@ -582,24 +641,25 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        var errorQueue = MessageNaming.GetErrorQueueName(spec.QueueName);
-        await channel.ExchangeDeclareAsync(errorQueue, "fanout", true, false,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-        await channel.QueueDeclareAsync(errorQueue, true, false, false, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        await channel.QueueBindAsync(errorQueue, errorQueue, string.Empty, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-
+        // MassTransit declares the exchange of a queue with the durability of the queue, and deletes it with the queue
+        // when the queue is not durable (temporary endpoints).
         if (spec.DeclareQueueExchange)
         {
-            await channel.ExchangeDeclareAsync(spec.QueueName, "fanout", true, false,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+            await channel.ExchangeDeclareAsync(spec.QueueName, "fanout", spec.Durable,
+                spec.AutoDelete || spec.Exclusive, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
 
         foreach (var binding in spec.Bindings)
         {
             await channel.ExchangeDeclareAsync(binding.ExchangeName, binding.ExchangeType, true, false,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (spec.DeclareQueueExchange)
+            {
+                // As MassTransit binds it: the exchange of the message type (or the topic exchange) to the exchange of
+                // the queue, which is bound to the queue.
+                await channel.ExchangeBindAsync(spec.QueueName, binding.ExchangeName, binding.RoutingKey,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
         }
 
         if (spec.Exclusive)
@@ -615,19 +675,27 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
         CancellationToken cancellationToken)
     {
         await channel.QueueDeclareAsync(spec.QueueName, spec.Durable, spec.Exclusive, spec.AutoDelete,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+            QueueArguments(spec), cancellationToken: cancellationToken).ConfigureAwait(false);
         if (spec.DeclareQueueExchange)
         {
             await channel.QueueBindAsync(spec.QueueName, spec.QueueName, string.Empty,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (var binding in spec.Bindings)
+        if (!spec.DeclareQueueExchange)
         {
-            await channel.QueueBindAsync(spec.QueueName, binding.ExchangeName, binding.RoutingKey,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+            foreach (var binding in spec.Bindings)
+            {
+                await channel.QueueBindAsync(spec.QueueName, binding.ExchangeName, binding.RoutingKey,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
         }
     }
+
+    private static Dictionary<string, object?>? QueueArguments(ListenerSpec spec) =>
+        spec.ExpiresAfter is { } expires
+            ? new Dictionary<string, object?> { ["x-expires"] = (long)expires.TotalMilliseconds }
+            : null;
 
     private async Task SuperviseAsync(CancellationToken cancellationToken)
     {
