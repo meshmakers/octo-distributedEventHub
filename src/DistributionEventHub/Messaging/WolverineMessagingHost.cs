@@ -338,7 +338,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 
         RabbitMqEndpoint endpoint = string.IsNullOrEmpty(routingKey)
             ? transport.Exchanges[exchangeName]
-            : transport.Exchanges[exchangeName].Topics[routingKey];
+            // The bus resolves a topic address from the transport's own topic cache, not from the exchange's: prepare that one.
+            : transport.Topics[RabbitMqEndpointUri.Topic(exchangeName, routingKey)];
         PrepareSender(endpoint, runtime);
         var bus = _host!.Services.GetRequiredService<IMessageBus>();
         await bus.EndpointFor(endpoint.Uri).SendAsync(message).ConfigureAwait(false);
