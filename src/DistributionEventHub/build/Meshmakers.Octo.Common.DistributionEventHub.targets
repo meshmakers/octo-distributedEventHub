@@ -1,0 +1,14 @@
+<Project>
+    <!--
+        Wolverine comes in with an analyzer (WolverineFx.Analyzers) and a source generator (JasperFx.SourceGenerator).
+        Both flow to every project that uses this package, and the analyzer reports WOLV0001 (an error in repositories that
+        treat warnings as errors) for each non-public class called Consumer or Handler, which have nothing to do with
+        Wolverine there. The event hub uses Wolverine internally only, so they are removed in the consuming projects.
+    -->
+    <Target Name="OctoDistributionEventHubRemoveWolverineAnalyzers" AfterTargets="ResolveLockFileAnalyzers">
+        <ItemGroup>
+            <Analyzer Remove="@(Analyzer)"
+                      Condition="'%(Analyzer.NuGetPackageId)' == 'WolverineFx.Analyzers' Or '%(Analyzer.NuGetPackageId)' == 'JasperFx.SourceGenerator'" />
+        </ItemGroup>
+    </Target>
+</Project>

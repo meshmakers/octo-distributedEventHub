@@ -28,6 +28,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <None Include="build\Meshmakers.Octo.Common.DistributionEventHub.targets" Pack="true" PackagePath="build;buildTransitive" />
         <None Include="..\..\assets\meshmakers64.png">
             <Pack>True</Pack>
             <PackagePath />
