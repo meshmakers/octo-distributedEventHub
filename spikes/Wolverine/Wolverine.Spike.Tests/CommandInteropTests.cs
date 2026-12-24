@@ -17,6 +17,15 @@ public class MtImportCkConsumer : IDistributedConsumer<ImportCkCommandRequest>
         context.RespondAsync(new SpikeEchoResponse($"mt:{context.Message.CacheFileKey}"));
 }
 
+/// <summary>Wolverine handler with the custom MT reply (see MtReply).</summary>
+public class WolverineImportCkCustomReplyHandler
+{
+    public static Task Handle(ImportCkCommandRequest command, Envelope envelope) =>
+        MtReply.RespondAsync(envelope,
+            "urn:message:Meshmakers.Octo.Services.Contracts.DistributionEventHub.Commands:SpikeEchoResponse",
+            new SpikeEchoResponse($"wolverine-custom:{command.CacheFileKey}"));
+}
+
 /// <summary>Wolverine-side command handler: answers the sender (MassTransit request client) with the response.</summary>
 public class WolverineImportCkHandler
 {
@@ -86,6 +95,52 @@ public class CommandInteropTests
                 "octo::bot::nobody-listens", new ImportCkCommandRequest("t1", "key-2"),
                 new CommandSendOptions { Mandatory = true, Timeout = TimeSpan.FromSeconds(10) });
             (await act.Should().ThrowAsync<Exception>()).Which.GetType().Name.Should().Be("CommandNotRoutableException");
+        }
+        catch (Exception e)
+        {
+            throw new Exception(e.Message + " | log: " + log.Flush(), e);
+        }
+        finally
+        {
+            await MtNode.StopAsync(mt);
+            await wolverine.StopAsync();
+        }
+    }
+
+    /// <summary>C1b: same as C1 but with the custom reply code (requestId carried via MapTenantIdFrom).</summary>
+    [Fact]
+    public async Task C1b_MassTransit_client_to_Wolverine_consumer_with_custom_reply()
+    {
+        var prefix = Broker.NewPrefix();
+        var log = new TestLog();
+        var queue = $"{prefix}-{CommandName}";
+        var sendExchange = $"{queue}::send";
+        await RawTopology.ExchangeAsync(sendExchange, "fanout", true, false);
+        await RawTopology.QueueBoundAsync(queue, true, true, sendExchange);
+
+        using var wolverine = await Host.CreateDefaultBuilder().UseWolverine(opts =>
+        {
+            opts.Discovery.DisableConventionalDiscovery();
+            opts.Discovery.IncludeType<WolverineImportCkCustomReplyHandler>();
+            opts.Capture(log);
+            Rabbit(opts, autoProvision: false);
+            opts.ListenToRabbitQueue(queue)
+                .UseMassTransitInterop(i =>
+                {
+                    i.UseSystemTextJsonForSerialization();
+                    i.MapTenantIdFrom<ImportCkCommandRequest>(e => MtReply.Carry(e.RequestId, e.ResponseAddress));
+                })
+                .DefaultIncomingMessage<ImportCkCommandRequest>();
+        }).StartAsync();
+
+        var mt = await MtNode.StartAsync(prefix, "MtClient", _ => { }, _ => { });
+        try
+        {
+            var hub = mt.GetRequiredService<IDistributionEventHubService>();
+            var response = await hub.GetCommandResponseAsync<ImportCkCommandRequest, SpikeEchoResponse>(
+                CommandName, new ImportCkCommandRequest("t1", "key-1b"),
+                new CommandSendOptions { Mandatory = true, Timeout = TimeSpan.FromSeconds(10) });
+            response.Echo.Should().Be("wolverine-custom:key-1b");
         }
         catch (Exception e)
         {
@@ -180,6 +235,36 @@ public class CommandInteropTests
         finally
         {
             await wolverine.StopAsync();
+            await MtNode.StopAsync(mt);
+        }
+    }
+
+    /// <summary>C3b: custom raw request client (requestId, responseAddress, mandatory) -> real MassTransit consumer.</summary>
+    [Fact]
+    public async Task C3b_Custom_request_client_to_MassTransit_consumer_with_mandatory()
+    {
+        var prefix = Broker.NewPrefix();
+        var queue = $"{prefix}-{CommandName}";
+        var sendExchange = $"{queue}::send";
+        const string ns = "urn:message:Meshmakers.Octo.Services.Contracts.DistributionEventHub.Commands:";
+        var mt = await MtNode.StartAsync(prefix, "MtConsumer", _ => { },
+            c => c.AddCommandConsumer<MtImportCkConsumer, ImportCkCommandRequest>(CommandName,
+                new CommandConsumerOptions()));
+        await using var client = await RawMtRequestClient.CreateAsync();
+        try
+        {
+            var reply = await client.RequestAsync(sendExchange, ns + "ImportCkCommandRequest",
+                new { tenantId = "t1", cacheFileKey = "key-3b" }, ns + "SpikeEchoResponse",
+                mandatory: true, TimeSpan.FromSeconds(10));
+            reply.GetProperty("message").GetProperty("echo").GetString().Should().Be("mt:key-3b");
+
+            await RawTopology.ExchangeAsync($"{prefix}-nobody::send", "fanout", true, false);
+            var act = () => client.RequestAsync($"{prefix}-nobody::send", ns + "ImportCkCommandRequest",
+                new { }, ns + "SpikeEchoResponse", mandatory: true, TimeSpan.FromSeconds(3));
+            (await act.Should().ThrowAsync<Exception>()).Which.Message.Should().Contain("NO_ROUTE");
+        }
+        finally
+        {
             await MtNode.StopAsync(mt);
         }
     }
