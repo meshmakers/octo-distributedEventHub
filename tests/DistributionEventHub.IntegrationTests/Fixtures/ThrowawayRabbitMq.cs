@@ -73,6 +73,13 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
         return (stdout + stderr).Split($"login refused: user '{VictimUser}'").Length - 1;
     }
 
+    /// <summary>Name, ready messages and consumers of every queue, to explain a failed assertion.</summary>
+    public async Task<string> ListQueuesAsync()
+    {
+        var result = await _container.ExecAsync(["rabbitmqctl", "list_queues", "name", "messages", "consumers"]);
+        return result.Stdout.Replace("\n", " | ");
+    }
+
     public ValueTask DisposeAsync() => _container.DisposeAsync();
 
     private async Task ControlAsync(params string[] arguments)

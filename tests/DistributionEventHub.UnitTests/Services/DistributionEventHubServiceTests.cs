@@ -25,6 +25,11 @@ public class DistributionEventHubServiceTests
             .Callback<string, string, string?, object, CancellationToken>((exchange, type, key, message, token) =>
                 _sent = (exchange, type, key, message, token))
             .Returns(Task.CompletedTask);
+        _eventsMock
+            .Setup(e => e.SendToQueueAsync(It.IsAny<string>(), It.IsAny<object>(), It.IsAny<CancellationToken>()))
+            .Callback<string, object, CancellationToken>((queue, message, token) =>
+                _sent = (queue, "queue", null, message, token))
+            .Returns(Task.CompletedTask);
 
         _sut = new DistributionEventHubService(new Mock<IBus>().Object, serviceAddressMock.Object,
             _eventsMock.Object);
@@ -50,7 +55,7 @@ public class DistributionEventHubServiceTests
         await _sut.SendAsync(new Uri("queue:my-queue"), new TestMessage { Data = "test" });
 
         _sent!.Value.Exchange.Should().Be("test-my-queue");
-        _sent.Value.Type.Should().Be("fanout");
+        _sent.Value.Type.Should().Be("queue", "a queue address is sent to the queue of that name");
     }
 
     [Fact]
