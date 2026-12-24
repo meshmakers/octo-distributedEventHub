@@ -83,3 +83,22 @@ public static class MtNode
         await provider.DisposeAsync();
     }
 }
+
+/// <summary>Raw RabbitMQ.Client provisioning for Wolverine hosts that run without AutoProvision.</summary>
+public static class RawTopology
+{
+    public static async Task ExchangeAsync(string name, string type, bool durable, bool autoDelete)
+    {
+        await using var connection = await Broker.ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync();
+        await channel.ExchangeDeclareAsync(name, type, durable, autoDelete);
+    }
+
+    public static async Task QueueBoundAsync(string queue, bool durable, bool autoDelete, string exchange)
+    {
+        await using var connection = await Broker.ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync();
+        await channel.QueueDeclareAsync(queue, durable, exclusive: false, autoDelete);
+        await channel.QueueBindAsync(queue, exchange, string.Empty);
+    }
+}
