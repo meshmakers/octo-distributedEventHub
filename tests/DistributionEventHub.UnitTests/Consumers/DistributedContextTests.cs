@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.Logging;
@@ -12,7 +11,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.UnitTests.Consumers;
 public class DistributedContextTests
 {
     private readonly Mock<ILogger<DistributedContext<ContextTestMessage>>> _loggerMock;
-    private readonly Mock<ConsumeContext<ContextTestMessage>> _consumeContextMock;
+    private readonly List<object> _responses = [];
     private readonly Mock<IDistributionEventHubService> _eventHubMock;
     private readonly DistributedContext<ContextTestMessage> _sut;
     private readonly ContextTestMessage _testMessage;
@@ -20,15 +19,18 @@ public class DistributedContextTests
     public DistributedContextTests()
     {
         _loggerMock = new Mock<ILogger<DistributedContext<ContextTestMessage>>>();
-        _consumeContextMock = new Mock<ConsumeContext<ContextTestMessage>>();
         _eventHubMock = new Mock<IDistributionEventHubService>();
 
         _testMessage = new ContextTestMessage { Id = "test-123", Content = "Hello" };
-        _consumeContextMock.Setup(c => c.Message).Returns(_testMessage);
 
         _sut = new DistributedContext<ContextTestMessage>(
             _loggerMock.Object,
-            _consumeContextMock.Object,
+            _testMessage,
+            response =>
+            {
+                _responses.Add(response);
+                return Task.CompletedTask;
+            },
             _eventHubMock.Object);
     }
 
@@ -45,7 +47,7 @@ public class DistributedContextTests
     }
 
     [Fact]
-    public async Task RespondAsync_DelegatesToConsumeContext()
+    public async Task RespondAsync_DelegatesToTheRespondHandler()
     {
         // Arrange
         var response = new ContextTestResponse { Result = "Success" };
@@ -54,7 +56,7 @@ public class DistributedContextTests
         await _sut.RespondAsync(response);
 
         // Assert
-        _consumeContextMock.Verify(c => c.RespondAsync(response), Times.Once);
+        _responses.Should().ContainSingle().Which.Should().BeSameAs(response);
     }
 
     [Fact]
@@ -120,7 +122,7 @@ public class DistributedContextTests
         await _sut.RespondAsync(errorResponse);
 
         // Assert
-        _consumeContextMock.Verify(c => c.RespondAsync(errorResponse), Times.Once);
+        _responses.Should().ContainSingle().Which.Should().BeSameAs(errorResponse);
     }
 }
 

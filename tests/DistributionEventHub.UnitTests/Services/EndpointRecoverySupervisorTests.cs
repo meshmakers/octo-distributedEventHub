@@ -295,6 +295,11 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
         _sut.FaultedEndpoints.Should().BeEmpty();
     }
 
+    private static Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandConsumerHost NewCommandHost() =>
+        new(Microsoft.Extensions.Options.Options.Create(new MassTransit.RabbitMqTransportOptions()),
+            new Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandEndpointRegistry(), Mock.Of<IServiceProvider>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandConsumerHost>.Instance);
+
     [Fact]
     public async Task HealthCheck_NamesTheFaultedEndpointsAndStaysDegraded()
     {
@@ -306,7 +311,7 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
             Registration = new HealthCheckRegistration("x", Mock.Of<IHealthCheck>(), HealthStatus.Degraded, null)
         };
 
-        var result = await new EndpointRecoveryHealthCheck(_sut)
+        var result = await new EndpointRecoveryHealthCheck(_sut, NewCommandHost())
             .CheckHealthAsync(context, TestContext.Current.CancellationToken);
 
         result.Status.Should().Be(HealthStatus.Degraded);

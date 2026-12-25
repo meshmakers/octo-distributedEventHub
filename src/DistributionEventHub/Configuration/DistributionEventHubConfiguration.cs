@@ -14,7 +14,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 /// </summary>
 
 internal class DistributionEventHubConfiguration(IServiceCollection serviceCollection,
-    WolverineListenerRegistry listenerRegistry)
+    WolverineListenerRegistry listenerRegistry, CommandEndpointRegistry commandRegistry)
     : IDistributionEventHubConfiguration
 {
     private readonly ServiceCollectionBusConfigurator _busConfigurator = new(serviceCollection);
@@ -111,20 +111,12 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
             return;
         }
 
-        var sendExchangeName = CacheCommon.GetSharedCommandSendExchangeName(prefixedCommandName);
         var queueName = options.MigratesLegacyCommand
             ? CacheCommon.GetMigratedSharedCommandQueueName(prefixedCommandName)
             : prefixedCommandName;
 
-        serviceCollection.AddSingleton<IConsumerDefinition<DistributedConsumer<TConsumer, TMessage>>>(
-            new SharedCommandConsumerDefinition<DistributedConsumer<TConsumer, TMessage>>(queueName,
-                sendExchangeName, options));
-        _busConfigurator.AddConsumer<DistributedConsumer<TConsumer, TMessage>>()
-            .Endpoint(c =>
-            {
-                c.Name = queueName;
-                c.ConfigureConsumeTopology = options.ConfigureConsumeTopology;
-            });
+        commandRegistry.Add(CommandEndpointSpecs.Shared(prefixedCommandName, queueName, typeof(TMessage), InstancePrefix,
+            options, CommandEndpointSpecs.Consumer<TConsumer, TMessage>(commandRegistry)));
         serviceCollection.AddScoped<TConsumer>();
 
         if (options.MigratesLegacyCommand)
@@ -154,22 +146,8 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         where TConsumer : class, IDistributedConsumer<TMessage>
         where TMessage : class
     {
-        _busConfigurator.AddConsumer<DistributedConsumer<TConsumer, TMessage>>()
-            .Endpoint(c =>
-            {
-                c.Name = prefixedCommandName;
-                c.Temporary = true;
-                c.ConfigureConsumeTopology = false;
-                if (options?.PrefetchCount is { } prefetchCount)
-                {
-                    c.PrefetchCount = prefetchCount;
-                }
-
-                if (options?.ConcurrentMessageLimit is { } concurrentMessageLimit)
-                {
-                    c.ConcurrentMessageLimit = concurrentMessageLimit;
-                }
-            });
+        commandRegistry.Add(CommandEndpointSpecs.Classic(prefixedCommandName, typeof(TMessage), InstancePrefix,
+            messageTopology: false, options, CommandEndpointSpecs.Consumer<TConsumer, TMessage>(commandRegistry)));
         serviceCollection.AddScoped<TConsumer>();
     }
 

@@ -15,8 +15,10 @@ using Xunit;
 namespace Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Messaging;
 
 /// <summary>
-///     Receive endpoints after a broker outage. A broker that is reachable but refuses the login makes MassTransit end
-///     the receive loop of an endpoint for good; a broker that is only unreachable does not.
+///     Receive endpoints after a broker outage: the command endpoints (own connection of the command consumer host), the
+///     event endpoints (event host) and the idle endpoint of the MassTransit bus. A broker that is reachable but refuses
+///     the login ends the receive loop of an endpoint of the bus for good and is a fault of the others; a broker that is
+///     only unreachable is retried for ever. After every recovery each queue has exactly one consumer.
 /// </summary>
 [Trait("Category", "Integration")]
 public class EndpointRecoveryTests : IAsyncLifetime
@@ -98,26 +100,32 @@ public class EndpointRecoveryTests : IAsyncLifetime
         var refusedBefore = await _broker.CountRefusedLoginsAsync();
         var host = _victim.GetRequiredService<WolverineMessagingHost>();
         var hostRefusedBefore = host.RefusedLogins;
+        var commands = _victim.GetRequiredService<CommandConsumerHost>();
+        var commandsFailedBefore = commands.FailedConnects;
         await SendTickAsync("queued");
         var queuesAfterSend = await _broker.ListQueuesAsync();
         await TestHelpers.WaitForCondition(() => _victimLog.Count("Broker login still fails") >= 2, Patience);
-        // Per supervisor: the event host counts its own refused logins; the bus supervisor is everything else the
-        // broker refused. Each keeps the bound of 3 the single bus had before the migration.
+        // Per supervisor: the event host and the command host count their own failed logins; the bus supervisor is
+        // everything else the broker refused. Each keeps the bound of 3 the single bus had before the migration.
         var brokerRefused = await _broker.CountRefusedLoginsAsync() - refusedBefore;
         var hostRefused = host.RefusedLogins - hostRefusedBefore;
+        var commandsFailed = commands.FailedConnects - commandsFailedBefore;
         hostRefused.Should().BeLessThanOrEqualTo(3,
             "the event host costs one login per round, whatever the number of endpoints");
-        (brokerRefused - hostRefused).Should().BeLessThanOrEqualTo(3,
+        commandsFailed.Should().BeLessThanOrEqualTo(3,
+            "the command host costs one login per round, whatever the number of endpoints");
+        (brokerRefused - hostRefused - commandsFailed).Should().BeLessThanOrEqualTo(3,
             "the bus supervisor costs one login per round, whatever the number of endpoints (broker total " +
-            brokerRefused + ", event host " + hostRefused + ")");
+            brokerRefused + ", event host " + hostRefused + ", command host " + commandsFailed + ")");
         await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
         var faulted = await CheckVictimHealthAsync();
         faulted.Status.Should().Be(HealthStatus.Degraded);
         faulted.Description.Should().Contain(TickQueue).And.Contain(VictimCommand,
-            "the bus endpoints and the event endpoints are named by their health checks");
+            "the command endpoints and the event endpoints are named by their health checks");
         await _broker.AcceptVictimLoginsAsync();
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        await AssertOneConsumerPerQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
         _victimLog.Count("Receive endpoint faulted: ").Should().Be(4, "one Error per endpoint and outage");
         _victimLog.Count("Receive endpoint recovered: ").Should().Be(4);
@@ -135,7 +143,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
     public async Task EndpointRemovedDuringTheOutage_IsNotStartedAgain()
     {
         await _broker.RefuseVictimLoginsAsync();
-        await WaitUntilEveryEndpointGaveUpAsync(1);
+        await WaitUntilEveryEndpointGaveUpAsync();
         await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
         await _ticks.DisposeAsync();
         await SendTickAsync("removed");
@@ -158,8 +166,36 @@ public class EndpointRecoveryTests : IAsyncLifetime
     }
 
     /// <summary>
-    ///     A process that stops and starts its bus during the outage: MassTransit skips the faulted endpoints, so the start
-    ///     succeeds without them.
+    ///     A command endpoint removed during the outage stays removed: no consumer and no queue of it after the others
+    ///     recovered.
+    /// </summary>
+    [Fact]
+    public async Task CommandEndpointRemovedDuringTheOutage_IsNotStartedAgain()
+    {
+        const string removedCommand = "recovery::removed";
+        var control = _victim.GetRequiredService<IEventHubControl>();
+        var removed = control.RegisterCommandConsumer<RecoveryCommand>(removedCommand,
+            (command, respond) => respond(new RecoveryReply { Id = command.Id }));
+        await removed.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+        (await RequestAsync(_peer, removedCommand, "before")).Id.Should().Be("before");
+
+        await _broker.RefuseVictimLoginsAsync();
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 5, Patience);
+        await removed.DisposeAsync();
+        await _broker.AcceptVictimLoginsAsync();
+
+        await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
+        (await RequestAsync(_peer, VictimCommand, "after")).Id.Should().Be("after");
+        var queues = await _broker.ListQueuesAsync();
+        queues.Should().NotContain("::removed", "the removed command endpoint declared nothing after the outage");
+        _victim.GetRequiredService<CommandConsumerHost>().Endpoints.Select(e => e.Name)
+            .Should().NotContain(n => n.Contains("::removed"));
+        await AssertOneConsumerPerQueueAsync();
+    }
+
+    /// <summary>
+    ///     A process that stops and starts its bus during the outage: the command host and the event host start again
+    ///     with their endpoints, the bus skips the faulted ones, so the start succeeds without them.
     /// </summary>
     [Fact]
     public async Task BusStoppedAndStartedDuringTheOutage_EveryEndpointReceivesAgain()
@@ -219,7 +255,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
             var consumers = EventQueueConsumers(await _broker.ListQueuesAsync());
             return consumers.Count > 0 && consumers.Values.All(c => c == 1);
         }, Patience, TimeSpan.FromSeconds(1));
-        await AssertOneConsumerPerEventQueueAsync();
+        await AssertOneConsumerPerQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
     }
 
@@ -257,7 +293,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         // Healthy means received from now on: at that moment every event queue has its consumer, not none and not a stale one.
-        await AssertOneConsumerPerEventQueueAsync();
+        await AssertOneConsumerPerQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
         _gaveUp.Endpoints.Should().BeEmpty("an unreachable broker is retried for ever");
         _victimLog.Count("Receive endpoint faulted: ").Should().Be(0);
@@ -268,7 +304,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
     ///     through its health check and its log. Read from the endpoint events, not from MassTransit's log: its log
     ///     context belongs to the first bus of the process, which is the peer's.
     /// </summary>
-    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 2)
+    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 1)
     {
         try
         {
@@ -281,19 +317,22 @@ public class EndpointRecoveryTests : IAsyncLifetime
         }
     }
 
-    private async Task AssertOneConsumerPerEventQueueAsync()
+    private async Task AssertOneConsumerPerQueueAsync()
     {
         var queues = await _broker.ListQueuesAsync();
-        var because = "every event endpoint has one consumer, none and a stale one lose messages. Queues: " +
-                      queues;
-        EventQueueConsumers(queues).Should().NotBeEmpty(because).And.OnlyContain(q => q.Value == 1, because);
+        var because = "every endpoint has one consumer, none and a stale one lose messages. Queues: " + queues;
+        var consumers = EventQueueConsumers(queues);
+        consumers.Should().NotBeEmpty(because).And.OnlyContain(q => q.Value == 1, because);
+        consumers.Keys.Should().Contain(q => q.Contains("::victim"), "the command queue of the victim is listed");
+        consumers.Keys.Should().Contain(q => q.Contains("::peer"), "the command queue of the peer is listed");
     }
 
     /// <summary>Consumers per event queue (the routed tick queue and the broadcast queues) from the broker's queue list.</summary>
     private static Dictionary<string, int> EventQueueConsumers(string queueList) => queueList
         .Split([" | ", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .Select(line => line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries))
-        .Where(f => f.Length >= 3 && (f[0].Contains("ticks") || f[0].Contains("octo::service::")) &&
+        .Where(f => f.Length >= 3 && (f[0].Contains("ticks") || f[0].Contains("octo::service::") ||
+                                      f[0].Contains("::victim") || f[0].Contains("::peer")) &&
                     int.TryParse(f[^1], out _))
         .ToDictionary(f => f[0], f => int.Parse(f[^1]));
 
@@ -305,6 +344,8 @@ public class EndpointRecoveryTests : IAsyncLifetime
             await TestHelpers.WaitForCondition(() => processes.All(process =>
                 process.GetRequiredService<IBusControl>().CheckHealth().Endpoints.Values
                     .All(e => e.Status == BusHealthStatus.Healthy == healthy) &&
+                process.GetRequiredService<CommandConsumerHost>().Endpoints
+                    .All(e => e.IsConsuming == healthy) &&
                 process.GetRequiredService<HealthCheckService>()
                     .CheckHealthAsync(r => r.Name == "EventHubEvents").GetAwaiter().GetResult()
                     .Status == HealthStatus.Healthy == healthy), Patience);
@@ -313,7 +354,9 @@ public class EndpointRecoveryTests : IAsyncLifetime
         {
             var states = processes.Select(process =>
                 "bus: " + string.Join(", ", process.GetRequiredService<IBusControl>().CheckHealth().Endpoints
-                    .Select(x => $"{x.Key}={x.Value.Status}")) + "; events: " + process
+                    .Select(x => $"{x.Key}={x.Value.Status}")) + "; commands: " + string.Join(", ",
+                    process.GetRequiredService<CommandConsumerHost>().Endpoints
+                        .Select(e => $"{e.Name}={e.IsConsuming}")) + "; events: " + process
                     .GetRequiredService<HealthCheckService>().CheckHealthAsync(r => r.Name == "EventHubEvents")
                     .GetAwaiter().GetResult().Status);
             throw new TimeoutException($"Not all endpoints are {(healthy ? "healthy" : "unhealthy")}: " +

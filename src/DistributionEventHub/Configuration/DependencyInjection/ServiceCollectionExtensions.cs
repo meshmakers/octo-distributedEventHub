@@ -60,7 +60,8 @@ public static class ServiceCollectionExtensions
         services.AddOptions();
 
         var listenerRegistry = new WolverineListenerRegistry();
-        var configuration = new DistributionEventHubConfiguration(services, listenerRegistry);
+        var commandRegistry = new CommandEndpointRegistry();
+        var configuration = new DistributionEventHubConfiguration(services, listenerRegistry, commandRegistry);
 
         // Check if the instance prefix is set in the options
         var serviceProvider = services.BuildServiceProvider();
@@ -96,6 +97,8 @@ public static class ServiceCollectionExtensions
         // scheduler stay on MassTransit. The health check has no "ready" tag and reports Degraded, like the one of
         // the MassTransit endpoints: a broker outage must not make a service unready or restart it.
         services.AddSingleton(listenerRegistry);
+        services.AddSingleton(commandRegistry);
+        services.AddSingleton<CommandConsumerHost>();
         services.AddSingleton<CommandRequestClient>();
         services.AddSingleton<ICommandRequestClient>(sp => sp.GetRequiredService<CommandRequestClient>());
         services.AddSingleton<WolverineMessagingHost>();

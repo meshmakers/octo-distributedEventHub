@@ -65,7 +65,7 @@ public class LegacyCommandMigrationUnitTests
     }
 
     [Fact]
-    public void AddCommandConsumer_WithOptions_RegistersAnEndpointDefinitionForTheSharedQueue()
+    public void AddCommandConsumer_WithOptions_RegistersTheSharedEndpoint()
     {
         var services = NewServices();
 
@@ -76,12 +76,13 @@ public class LegacyCommandMigrationUnitTests
                 new CommandConsumerOptions { MigratesLegacyCommand = true });
         });
 
-        services.Should().Contain(d =>
-            d.ServiceType == typeof(IConsumerDefinition<DistributedConsumer<NoopConsumer, string>>));
+        var spec = SpecsOf(services).Should().ContainSingle().Subject;
+        spec.Durable.Should().BeTrue();
+        spec.Exclusive.Should().BeFalse();
     }
 
     [Fact]
-    public void AddCommandConsumer_WithoutOptions_RegistersNoSharedEndpointDefinition()
+    public void AddCommandConsumer_WithoutOptions_RegistersTheClassicExclusiveEndpoint()
     {
         var services = NewServices();
 
@@ -91,8 +92,9 @@ public class LegacyCommandMigrationUnitTests
             config.AddCommandConsumer<NoopConsumer, string>("cmd");
         });
 
-        services.Should().NotContain(d =>
-            d.ServiceType == typeof(IConsumerDefinition<DistributedConsumer<NoopConsumer, string>>));
+        var spec = SpecsOf(services).Should().ContainSingle().Subject;
+        spec.Durable.Should().BeFalse();
+        spec.Exclusive.Should().BeTrue();
     }
 
     [Fact]
@@ -157,6 +159,9 @@ public class LegacyCommandMigrationUnitTests
         logger.Messages[1].Should().Contain("p-b").And.Contain("p-c").And.NotContain("p-a");
         logger.Levels.Should().OnlyContain(l => l == LogLevel.Warning);
     }
+
+    private static IReadOnlyList<Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandEndpointSpec> SpecsOf(
+        IServiceCollection services) => BusObserverDescriptors.SpecsOf(services);
 
     private static ServiceCollection NewServices()
     {

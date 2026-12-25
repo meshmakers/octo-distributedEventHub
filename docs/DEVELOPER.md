@@ -939,6 +939,27 @@ The metrics have the label `endpoint`: the queue name without its random part (`
 Alerts match the log texts and metric names: do not change them without the alerts. The health check stays Degraded and
 without the `ready` tag on purpose: a broker outage must not take a service out of the load balancer or restart it.
 
+### Command endpoints (command consumer host)
+
+Command consumers (`AddCommandConsumer`, `RegisterCommandConsumer`) do not run on MassTransit any more (AB#11755): the
+`CommandConsumerHost` consumes them on RabbitMQ.Client with **one connection** for all command endpoints of the process
+(one consumer channel and one answer channel per endpoint). Messages are read from and answered in the MassTransit
+envelope (`MassTransitEnvelopeCodec`), so requesters and responders of MassTransit 8.5.x and of this library understand
+each other. Per delivery: three retries after 1, 5 and 15 seconds (`RetryAttempt` in `CommandDeliveryInfo`), then the
+fault goes to the requester and the message to `{queue}_error`; a message of an unhandled type goes to `{queue}_skipped`;
+`SuppressFaults` swallows the fault. The host supervises itself as the event host does:
+
+- A lost connection or channel, an unreachable broker or a refused login is retried for ever, pauses 5 to 60 seconds
+  (shortened by up to a quarter at random), one login per round for all endpoints; the endpoints keep their handlers.
+  After the recovery each queue has exactly one consumer (the old connection is closed before the next login).
+- An unreachable broker logs one `Receive endpoint stopped: {EndpointName} (broker not reachable)` (Warning) per
+  endpoint and outage; a refused login (or any other failure of an endpoint) one
+  `Receive endpoint faulted: {EndpointName} ({Reason})` (Error) and the endpoint is listed by `EventHubEndpoints`.
+- `IEventHubControl.StartAsync` returns when every endpoint made its first attempt, like the bus did; it does not fail
+  on a broker that is down. `EndpointHandle.DisposeAsync` removes an endpoint for good, also during an outage.
+- Tests: `EndpointRecoveryTests` (broker stopped and started, connections lost while the broker runs, refused login,
+  endpoint removed during the outage).
+
 ---
 
 ## Configuration Options

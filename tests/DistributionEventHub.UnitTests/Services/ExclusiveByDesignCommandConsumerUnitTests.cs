@@ -3,6 +3,7 @@ using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -62,13 +63,13 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     [MemberData(nameof(EmptyReasons))]
     public void RegisterCommandConsumer_RejectsAnEmptyReason_BeforeTouchingTheBus(string reason)
     {
-        var (sut, bus, _) = NewEventHubControl();
+        var (sut, host, _) = NewEventHubControl();
 
         var act = () => sut.RegisterCommandConsumer<string>("cmd", (_, _) => Task.CompletedTask,
             new CommandConsumerOptions { ExclusiveByDesignReason = reason });
 
         act.Should().Throw<ArgumentException>().WithMessage("*ExclusiveByDesignReason*empty*");
-        bus.Invocations.Should().BeEmpty();
+        host.Endpoints.Should().BeEmpty();
     }
 
     public static TheoryData<CommandConsumerOptions, string> Contradictions => new()
@@ -91,23 +92,24 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     [MemberData(nameof(Contradictions))]
     public void RegisterCommandConsumer_RejectsSharedTopologyOptions(CommandConsumerOptions options, string message)
     {
-        var (sut, bus, _) = NewEventHubControl();
+        var (sut, host, _) = NewEventHubControl();
 
         var act = () => sut.RegisterCommandConsumer<string>("cmd", (_, _) => Task.CompletedTask, options);
 
         act.Should().Throw<ArgumentException>().WithMessage(message);
-        bus.Invocations.Should().BeEmpty();
+        host.Endpoints.Should().BeEmpty();
     }
 
     [Fact]
-    public void AddCommandConsumer_ExclusiveByDesign_RegistersNoDeprecationObserver_NoSharedDefinition()
+    public void AddCommandConsumer_ExclusiveByDesign_RegistersNoDeprecationObserver_KeepsTheClassicQueue()
     {
         var services = AddConsumer(CommandConsumerOptions.ExclusiveByDesign(Reason));
 
         services.Should().NotContain(d => d.IsFeatureBusObserver(),
             "neither the deprecation notice nor the legacy bridge applies to an exclusive-by-design consumer");
-        services.Should().NotContain(d =>
-            d.ServiceType == typeof(IConsumerDefinition<DistributedConsumer<NoopConsumer, string>>));
+        var spec = BusObserverDescriptors.SpecsOf(services).Should().ContainSingle().Subject;
+        spec.Exclusive.Should().BeTrue("the classic queue is kept");
+        spec.Durable.Should().BeFalse();
     }
 
     [Fact]
@@ -121,14 +123,15 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     [Fact]
     public void RegisterCommandConsumer_ExclusiveByDesign_UsesTheClassicQueueName_AndLogsNoWarning()
     {
-        var (sut, bus, logger) = NewEventHubControl();
+        var (sut, host, logger) = NewEventHubControl();
         var command = $"cmd-{Guid.NewGuid():N}";
 
         sut.RegisterCommandConsumer<string>(command, (_, _) => Task.CompletedTask,
             CommandConsumerOptions.ExclusiveByDesign(Reason));
 
-        bus.Verify(b => b.ConnectReceiveEndpoint($"test-{command}", It.IsAny<Action<IReceiveEndpointConfigurator>>()),
-            Times.Once, "the queue keeps the classic name: no ::shared queue");
+        var endpoint = host.Endpoints.Should().ContainSingle().Subject;
+        endpoint.Name.Should().Be($"test-{command}", "the queue keeps the classic name: no ::shared queue");
+        endpoint.Spec.Exclusive.Should().BeTrue();
         logger.Levels.Should().NotContain(LogLevel.Warning);
     }
 
@@ -164,19 +167,19 @@ public class ExclusiveByDesignCommandConsumerUnitTests
         return services;
     }
 
-    private static (IEventHubControl Sut, Mock<IBusControl> Bus, CapturingLogger<EventHubControl> Logger)
+    private static (IEventHubControl Sut, CommandConsumerHost Host, CapturingLogger<EventHubControl> Logger)
         NewEventHubControl()
     {
         var bus = new Mock<IBusControl>();
-        bus.Setup(b => b.ConnectReceiveEndpoint(It.IsAny<string>(), It.IsAny<Action<IReceiveEndpointConfigurator>>()))
-            .Returns(Mock.Of<HostReceiveEndpointHandle>());
+        var host = new CommandConsumerHost(Options.Create(new RabbitMqTransportOptions()),
+            new CommandEndpointRegistry(), Mock.Of<IServiceProvider>(), NullLogger<CommandConsumerHost>.Instance);
         var address = new Mock<IBroadcastServiceAddress>();
         address.SetupGet(a => a.InstancePrefix).Returns("test");
         var logger = new CapturingLogger<EventHubControl>();
         var sut = new EventHubControl(bus.Object,
             new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object, address.Object, logger,
-            Options.Create(new RabbitMqTransportOptions()), NullLoggerFactory.Instance);
-        return (sut, bus, logger);
+            Options.Create(new RabbitMqTransportOptions()), NullLoggerFactory.Instance, host);
+        return (sut, host, logger);
     }
 
     private sealed class NoopConsumer : IDistributedConsumer<string>

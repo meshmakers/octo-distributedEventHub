@@ -16,6 +16,8 @@ public class EndpointHandle : IAsyncDisposable
     private readonly ListenerRegistration? _registration;
     private readonly IAsyncDisposable? _companion;
     private readonly EndpointRecoverySupervisor? _recovery;
+    private readonly CommandConsumerHost? _commands;
+    private readonly CommandEndpoint? _commandEndpoint;
 
     /// <summary>
     ///     Wraps a MassTransit endpoint handle.
@@ -30,6 +32,14 @@ public class EndpointHandle : IAsyncDisposable
     {
         _events = events;
         _registration = registration;
+    }
+
+    /// <summary>A command endpoint of the command consumer host, with a helper that lives as long as the endpoint.</summary>
+    internal EndpointHandle(CommandConsumerHost commands, CommandEndpoint endpoint, IAsyncDisposable? companion)
+    {
+        _commands = commands;
+        _commandEndpoint = endpoint;
+        _companion = companion;
     }
 
     /// <summary>
@@ -60,6 +70,12 @@ public class EndpointHandle : IAsyncDisposable
             return;
         }
 
+        if (_commandEndpoint != null)
+        {
+            await _commandEndpoint.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         await _handle!.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -72,6 +88,12 @@ public class EndpointHandle : IAsyncDisposable
             if (_registration != null)
             {
                 await _events!.RemoveAsync(_registration, cts.Token).ConfigureAwait(false);
+                return;
+            }
+
+            if (_commandEndpoint != null)
+            {
+                await _commands!.RemoveAsync(_commandEndpoint, cts.Token).ConfigureAwait(false);
                 return;
             }
 
