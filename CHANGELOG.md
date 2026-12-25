@@ -38,6 +38,19 @@ until a release assigns the version.
   `IDistributionEventHubService` (`SendAsync`, `PublishAsync`) and the command clients. Consuming projects that referenced
   MassTransit types through the hub add the package themselves (tests that pin the wire format reference
   `MassTransit.RabbitMQ` 8.5.12 test-only).
+- Package dependencies of `Meshmakers.Octo.Common.DistributionEventHub` change: `MassTransit.RabbitMQ` and
+  `MassTransit.Hangfire` are removed; `Hangfire.Core`, `WolverineFx.RabbitMQ` and
+  `Microsoft.Extensions.Diagnostics.HealthChecks` are added. The `buildTransitive` targets of the package strip the Wolverine
+  analyzers and source generator from consuming projects. A consumer that used MassTransit types only through the hub no
+  longer compiles and must reference the MassTransit package itself (or drop the usage).
+- The public constructor `EndpointHandle(HostReceiveEndpointHandle)` is removed (it needed a MassTransit type).
+  `EndpointHandle` is now extendable for test doubles of `IEventHubControl`: it has a protected parameterless constructor,
+  virtual members (`WaitUntilReadyAsync`, `DisposeAsync`) and the new virtual property `QueueName`.
+
+### Added
+
+- `HangfireSchedulerEndpointOptions` (namespace `Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options`), public:
+  the queue name of the Hangfire scheduler, `{instance}-hangfire` (`QueueName`), set by `AddHangfireMessageScheduler`.
 
 ### Fixed
 
