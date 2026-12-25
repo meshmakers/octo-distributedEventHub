@@ -60,7 +60,7 @@ internal static class HangfireSchedulerTopology
 ///     </para>
 /// </remarks>
 internal sealed class LegacyHangfireSchedulerBindingRemover(
-    IOptions<RabbitMqTransportOptions> transportOptions,
+    IOptions<BrokerTransportOptions> transportOptions,
     Func<string> instancePrefix,
     ILogger<LegacyHangfireSchedulerBindingRemover> logger) : IBusObserver
 {

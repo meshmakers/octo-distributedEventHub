@@ -129,18 +129,6 @@ public interface IDistributionEventHubConfiguration
         where TMessage : class;
 
     /// <summary>
-    ///     Adds a SagaStateMachine to the registry, using the factory method, and updates the registrar prior to registering so that the default
-    ///     saga registrar isn't notified.
-    /// </summary>
-    /// <param name="configure"></param>
-    /// <typeparam name="TStateMachine"></typeparam>
-    /// <typeparam name="T"></typeparam>
-    ISagaRegistrationConfigurator<T> AddSagaStateMachine<TStateMachine, T>(
-        Action<IRegistrationContext, ISagaConfigurator<T>>? configure = null)
-        where TStateMachine : class, SagaStateMachine<T>
-        where T : class, SagaStateMachineInstance;
-
-    /// <summary>
     ///     Adds a message scheduler using Hangfire to the DI container
     /// </summary>
     void AddHangfireMessageScheduler();

@@ -1094,3 +1094,14 @@ Run the integration suite as the adapter user: `OCTO_DEH_IT_AS_ADAPTER=1 dotnet 
 `CommandDeliveryTests` and `CommandSendOptionsTests` use `octo::method::` command names on purpose (they test the CK method topology), so
 they need the core user and crash the test host as the adapter user. Every other broker test passes as the adapter user (51 tests on
 2026-11-07: shared, exclusive, migrating and routed commands, topic exchanges, broadcast events, legacy bridge).
+
+## Breaking changes of the Wolverine migration (AB#11755)
+
+* The MassTransit saga API is gone from the public surface: `IDistributionEventHubConfiguration.AddSagaStateMachine`,
+  `TenantSagaStateMachineInstance` and the saga repository of the hub. No repository of the platform used them; the
+  `SampleServiceMars` state machine is removed with them.
+* `ITenantResolver` (the tenant to repository name mapping of the distributed cache) stays, without the
+  `GetRepositoryNameAsync(ConsumeContext)` overload, which needed a MassTransit type.
+* The options type of every broker connection the library opens is the hub's own `BrokerTransportOptions`, filled from the
+  same `DistributionEventHub` keys as before (`BrokerHost`, `BrokerPort`, `BrokerUser`, `BrokerPassword`); existing
+  appsettings and helm values keep working (`BrokerTransportOptionsBindingTests`).

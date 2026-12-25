@@ -5,7 +5,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
-using RabbitMqTransportOptions = MassTransit.RabbitMqTransportOptions;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 
@@ -140,7 +139,7 @@ internal sealed class CommandConsumerHost : IAsyncDisposable
     /// <summary>How long a stop waits for the commands that are being handled.</summary>
     internal static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(30);
 
-    private readonly IOptions<RabbitMqTransportOptions> _options;
+    private readonly IOptions<BrokerTransportOptions> _options;
     private readonly CommandEndpointRegistry _registry;
     private readonly ILogger<CommandConsumerHost> _logger;
     private readonly List<CommandEndpoint> _endpoints = [];
@@ -156,7 +155,7 @@ internal sealed class CommandConsumerHost : IAsyncDisposable
     private bool _registryRead;
     private volatile bool _disposed;
 
-    public CommandConsumerHost(IOptions<RabbitMqTransportOptions> options, CommandEndpointRegistry registry,
+    public CommandConsumerHost(IOptions<BrokerTransportOptions> options, CommandEndpointRegistry registry,
         IServiceProvider services, ILogger<CommandConsumerHost> logger)
     {
         registry.Services = services;

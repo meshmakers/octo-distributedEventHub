@@ -12,7 +12,6 @@ using Wolverine.RabbitMQ;
 using Wolverine.RabbitMQ.Internal;
 using Wolverine.Runtime;
 using Wolverine.Runtime.Handlers;
-using RabbitMqTransportOptions = MassTransit.RabbitMqTransportOptions;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 
@@ -51,7 +50,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
 
     internal static readonly TimeSpan SendRetryMaximumPause = TimeSpan.FromSeconds(30);
 
-    private readonly IOptions<RabbitMqTransportOptions> _transportOptions;
+    private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
     private readonly WolverineListenerRegistry _registry;
@@ -68,7 +67,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
     private Task _loop = Task.CompletedTask;
     private volatile string? _brokerProblem;
 
-    public WolverineMessagingHost(IOptions<RabbitMqTransportOptions> transportOptions, ILoggerFactory loggerFactory,
+    public WolverineMessagingHost(IOptions<BrokerTransportOptions> transportOptions, ILoggerFactory loggerFactory,
         WolverineListenerRegistry registry, IServiceProvider services)
     {
         _transportOptions = transportOptions;

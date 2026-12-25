@@ -17,7 +17,7 @@ public class BrokerConnectionFactoryTests
     [Fact]
     public void Create_NoBrokerUserConfigured_KeepsTheRabbitMqClientDefaults_LikeMassTransit()
     {
-        // The local default: BrokerUser/BrokerPassword are not set, ConfigureRabbitMqTransportOptions maps the nulls.
+        // The local default: BrokerUser/BrokerPassword are not set, ConfigureBrokerTransportOptions maps the nulls.
         var options = TransportOptionsFrom(new DistributionEventHubOptions());
         options.User.Should().BeNull();
         options.Pass.Should().BeNull();
@@ -33,7 +33,7 @@ public class BrokerConnectionFactoryTests
     [InlineData("   ")]
     public void Create_BlankBrokerUser_KeepsTheRabbitMqClientDefaults(string blank)
     {
-        var factory = BrokerConnectionFactory.Create(new RabbitMqTransportOptions { User = blank, Pass = blank }, "bridge");
+        var factory = BrokerConnectionFactory.Create(new BrokerTransportOptions { User = blank, Pass = blank }, "bridge");
 
         factory.UserName.Should().Be(ConnectionFactory.DefaultUser);
         factory.Password.Should().Be(ConnectionFactory.DefaultPass);
@@ -56,7 +56,7 @@ public class BrokerConnectionFactoryTests
     [Fact]
     public void Create_OnlyUserConfigured_DecidesUserAndPasswordIndependently_LikeMassTransit()
     {
-        var factory = BrokerConnectionFactory.Create(new RabbitMqTransportOptions { User = "octo-mq-user", Pass = null },
+        var factory = BrokerConnectionFactory.Create(new BrokerTransportOptions { User = "octo-mq-user", Pass = null },
             "bridge");
 
         factory.UserName.Should().Be("octo-mq-user");
@@ -66,7 +66,7 @@ public class BrokerConnectionFactoryTests
     [Fact]
     public void Create_AppliesHostPortVirtualHostTlsAndClientName()
     {
-        var factory = BrokerConnectionFactory.Create(new RabbitMqTransportOptions
+        var factory = BrokerConnectionFactory.Create(new BrokerTransportOptions
         {
             Host = "broker.example", Port = 5671, VHost = "octo", UseSsl = true
         }, "dev-hangfire-legacy-binding-cleanup");
@@ -82,16 +82,16 @@ public class BrokerConnectionFactoryTests
     [Fact]
     public void Create_EmptyVirtualHost_UsesTheRootVirtualHost()
     {
-        var factory = BrokerConnectionFactory.Create(new RabbitMqTransportOptions { VHost = "" }, "bridge");
+        var factory = BrokerConnectionFactory.Create(new BrokerTransportOptions { VHost = "" }, "bridge");
 
         factory.VirtualHost.Should().Be("/");
         factory.Ssl.Enabled.Should().BeFalse();
     }
 
-    private static RabbitMqTransportOptions TransportOptionsFrom(DistributionEventHubOptions hubOptions)
+    private static BrokerTransportOptions TransportOptionsFrom(DistributionEventHubOptions hubOptions)
     {
-        var options = new RabbitMqTransportOptions();
-        new ConfigureRabbitMqTransportOptions(Options.Create(hubOptions)).Configure(options);
+        var options = new BrokerTransportOptions();
+        new ConfigureBrokerTransportOptions(Options.Create(hubOptions)).Configure(options);
         return options;
     }
 }

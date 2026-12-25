@@ -29,7 +29,7 @@ public static class ServiceCollectionExtensions
     /// </param>
     /// <param name="configurationAction">Basic configuration of the distribution event hub.</param>
     /// <returns>
-    ///     The <see cref="T:Microsoft.SagaRegistrationConfiguratorExtensions.DependencyInjection.IServiceCollection" /> so that additional calls
+    ///     The <see cref="T:Microsoft.Extensions.DependencyInjection.IServiceCollection" /> so that additional calls
     ///     can
     ///     be chained.
     /// </returns>
@@ -50,7 +50,7 @@ public static class ServiceCollectionExtensions
     /// <param name="services">The current service collection</param>
     /// <param name="configurationAction">Basic configuration of the distribution event hub.</param>
     /// <returns>
-    ///     The <see cref="T:Microsoft.SagaRegistrationConfiguratorExtensions.DependencyInjection.IServiceCollection" /> so that additional calls
+    ///     The <see cref="T:Microsoft.Extensions.DependencyInjection.IServiceCollection" /> so that additional calls
     ///     can
     ///     be chained.
     /// </returns>
@@ -85,7 +85,8 @@ public static class ServiceCollectionExtensions
             throw DistributedOperationFailedException.NoUniqueServiceAddress();
         }
 
-        services.ConfigureOptions<ConfigureRabbitMqTransportOptions>();
+        services.ConfigureOptions<ConfigureBrokerTransportOptions>();
+        services.ConfigureOptions<ConfigureMassTransitTransportOptions>();
 
         services.TryAddSingleton<ITenantResolver, DefaultTenantResolver>();
         services.TryAddSingleton<IDistributionEventHubService, DistributionEventHubService>();

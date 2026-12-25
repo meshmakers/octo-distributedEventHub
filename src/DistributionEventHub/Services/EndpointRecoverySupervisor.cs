@@ -46,7 +46,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
     private bool _loopActive;
     private bool _stopping;
 
-    public EndpointRecoverySupervisor(IOptions<RabbitMqTransportOptions> options,
+    public EndpointRecoverySupervisor(IOptions<BrokerTransportOptions> options,
         ILogger<EndpointRecoverySupervisor> logger)
         : this(logger, cancellationToken => CheckLoginAsync(options.Value, cancellationToken), TimeProvider.System)
     {
@@ -263,7 +263,7 @@ internal sealed class EndpointRecoverySupervisor : IReceiveEndpointObserver, IBu
         return pause * (1 - random / 4);
     }
 
-    private static async Task CheckLoginAsync(RabbitMqTransportOptions options, CancellationToken cancellationToken)
+    private static async Task CheckLoginAsync(BrokerTransportOptions options, CancellationToken cancellationToken)
     {
         var factory = BrokerConnectionFactory.Create(options, "octo-eventhub-login-check");
         factory.AutomaticRecoveryEnabled = false;

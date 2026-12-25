@@ -171,14 +171,14 @@ public class ExclusiveByDesignCommandConsumerUnitTests
         NewEventHubControl()
     {
         var bus = new Mock<IBusControl>();
-        var host = new CommandConsumerHost(Options.Create(new RabbitMqTransportOptions()),
+        var host = new CommandConsumerHost(Options.Create(new BrokerTransportOptions()),
             new CommandEndpointRegistry(), Mock.Of<IServiceProvider>(), NullLogger<CommandConsumerHost>.Instance);
         var address = new Mock<IBroadcastServiceAddress>();
         address.SetupGet(a => a.InstancePrefix).Returns("test");
         var logger = new CapturingLogger<EventHubControl>();
         var sut = new EventHubControl(bus.Object,
             new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object, address.Object, logger,
-            Options.Create(new RabbitMqTransportOptions()), NullLoggerFactory.Instance, host);
+            Options.Create(new BrokerTransportOptions()), NullLoggerFactory.Instance, host);
         return (sut, host, logger);
     }
 

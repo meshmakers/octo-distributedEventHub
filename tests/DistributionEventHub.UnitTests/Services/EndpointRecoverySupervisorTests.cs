@@ -296,7 +296,7 @@ public sealed class EndpointRecoverySupervisorTests : IDisposable
     }
 
     private static Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandConsumerHost NewCommandHost() =>
-        new(Microsoft.Extensions.Options.Options.Create(new MassTransit.RabbitMqTransportOptions()),
+        new(Microsoft.Extensions.Options.Options.Create(new Meshmakers.Octo.Common.DistributionEventHub.Configuration.BrokerTransportOptions()),
             new Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandEndpointRegistry(), Mock.Of<IServiceProvider>(),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandConsumerHost>.Instance);
 

@@ -1,3 +1,4 @@
+using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using MassTransit;
 using MassTransit.RabbitMqTransport;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
@@ -11,7 +12,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 ///     Represents the event hub control
 /// </summary>
 internal class EventHubControl(IBusControl busControl, IEventMessaging events, IBroadcastServiceAddress serviceAddress,
-    ILogger<EventHubControl> logger, IOptions<RabbitMqTransportOptions> transportOptions,
+    ILogger<EventHubControl> logger, IOptions<BrokerTransportOptions> transportOptions,
     ILoggerFactory loggerFactory, CommandConsumerHost commands)
     : IEventHubControl
 {

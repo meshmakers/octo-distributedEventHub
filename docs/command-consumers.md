@@ -63,7 +63,7 @@ testcontainer), `Bound_ClassicConsumerAppears_PublishProbeSeesIt_…`, `SharedQu
 parallel suite from host scheduling delays, not from the bridge (`docs/TEST-CONCEPT.md`, "Timing assertions under parallel load").
 **Broker credentials:** the bridge and the Hangfire legacy binding cleanup build their RabbitMQ connection with
 `Configuration/BrokerConnectionFactory`, which applies `BrokerUser`/`BrokerPassword` like MassTransit 8.5.x, checked with 8.5.10 (null or
-whitespace → not applied, RabbitMQ client default `guest`). Never assign `RabbitMqTransportOptions.User`/`Pass` to a
+whitespace → not applied, RabbitMQ client default `guest`). Never assign `BrokerTransportOptions.User`/`Pass` to a
 `ConnectionFactory` directly: with no broker user configured that throws `Value cannot be null (Parameter 'userName')` while
 the bus connects. Tests: `BrokerConnectionFactoryTests`, `NoBrokerUserConfigured_ConnectsWithTheMassTransitDefaults_AndBinds`.
 Every migrated command has its own bridge. For DI registrations one `LegacyCommandBridgeObserver` per configuration owns

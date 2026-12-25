@@ -4,7 +4,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
-using RabbitMqTransportOptions = MassTransit.RabbitMqTransportOptions;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 
@@ -47,7 +46,7 @@ internal interface ICommandRequestClient
 /// </summary>
 internal sealed class CommandRequestClient : ICommandRequestClient, IAsyncDisposable
 {
-    private readonly IOptions<RabbitMqTransportOptions> _transportOptions;
+    private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILogger<CommandRequestClient> _logger;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<IncomingEnvelope>> _pending = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -57,7 +56,7 @@ internal sealed class CommandRequestClient : ICommandRequestClient, IAsyncDispos
     private IConnection? _connection;
     private IChannel? _channel;
 
-    public CommandRequestClient(IOptions<RabbitMqTransportOptions> transportOptions,
+    public CommandRequestClient(IOptions<BrokerTransportOptions> transportOptions,
         ILogger<CommandRequestClient> logger)
     {
         _transportOptions = transportOptions;

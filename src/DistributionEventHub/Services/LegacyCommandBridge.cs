@@ -96,7 +96,7 @@ internal sealed class LegacyCommandBridge : IAsyncDisposable
 
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
 
-    private readonly RabbitMqTransportOptions _transportOptions;
+    private readonly BrokerTransportOptions _transportOptions;
     private readonly string _legacyName;
     private readonly string _sharedQueue;
     private readonly string _clientName;
@@ -123,7 +123,7 @@ internal sealed class LegacyCommandBridge : IAsyncDisposable
     /// <param name="interval">Time between two reconcile passes</param>
     /// <param name="logger">Logger</param>
     /// <param name="timeProvider">Clock and timer of the background loop; <see cref="TimeProvider.System" /> when null</param>
-    public LegacyCommandBridge(RabbitMqTransportOptions transportOptions, string legacyName, string sharedQueue,
+    public LegacyCommandBridge(BrokerTransportOptions transportOptions, string legacyName, string sharedQueue,
         TimeSpan? interval, ILogger logger, TimeProvider? timeProvider = null)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;

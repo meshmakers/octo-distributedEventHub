@@ -131,7 +131,7 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
             }
 
             _legacyBridgeFactories.Add(sp => new LegacyCommandBridge(
-                sp.GetRequiredService<IOptions<RabbitMqTransportOptions>>().Value, prefixedCommandName, queueName,
+                sp.GetRequiredService<IOptions<BrokerTransportOptions>>().Value, prefixedCommandName, queueName,
                 options.LegacyProbeInterval,
                 sp.GetRequiredService<ILoggerFactory>().CreateLogger<LegacyCommandBridge>()));
         }
@@ -204,13 +204,6 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         serviceCollection.AddScoped<TConsumer>();
     }
 
-    public ISagaRegistrationConfigurator<T>
-        AddSagaStateMachine<TStateMachine, T>(Action<IRegistrationContext, ISagaConfigurator<T>>? configure = null)
-        where TStateMachine : class, SagaStateMachine<T> where T : class, SagaStateMachineInstance
-    {
-        return _busConfigurator.AddSagaStateMachine<TStateMachine, T>();
-    }
-
     public void AddHangfireMessageScheduler()
     {
         UsePublishMessageScheduler = true;
@@ -224,7 +217,7 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         // set after this call.
         _busConfigurator.AddHangfireConsumers(o => o.QueueName = HangfireSchedulerTopology.GetQueueName(InstancePrefix));
         serviceCollection.AddBusObserver(sp => new LegacyHangfireSchedulerBindingRemover(
-            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<RabbitMqTransportOptions>>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<BrokerTransportOptions>>(),
             () => InstancePrefix,
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LegacyHangfireSchedulerBindingRemover>>()));
     }

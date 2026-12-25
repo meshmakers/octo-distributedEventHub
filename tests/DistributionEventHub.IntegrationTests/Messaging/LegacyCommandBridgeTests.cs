@@ -1,3 +1,4 @@
+using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using FluentAssertions;
 using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
@@ -40,7 +41,7 @@ public class LegacyCommandBridgeTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
         HostName = rabbitMq.Host, Port = rabbitMq.Port, UserName = rabbitMq.Username, Password = rabbitMq.Password
     }.CreateConnectionAsync(TestContext.Current.CancellationToken);
 
-    private LegacyCommandBridge NewBridge() => new(new RabbitMqTransportOptions
+    private LegacyCommandBridge NewBridge() => new(new BrokerTransportOptions
     {
         Host = rabbitMq.Host, Port = (ushort)rabbitMq.Port, User = rabbitMq.Username, Pass = rabbitMq.Password
     }, _legacy, Shared, TimeSpan.FromMilliseconds(200), NullLogger.Instance);
@@ -106,7 +107,7 @@ public class LegacyCommandBridgeTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     public async Task NoBrokerUserConfigured_ConnectsWithTheMassTransitDefaults_AndBinds()
     {
         await DeclareSharedQueue();
-        await using var bridge = new LegacyCommandBridge(new RabbitMqTransportOptions
+        await using var bridge = new LegacyCommandBridge(new BrokerTransportOptions
         {
             Host = rabbitMq.Host, Port = (ushort)rabbitMq.Port, User = null, Pass = null
         }, _legacy, Shared, TimeSpan.FromMilliseconds(200), NullLogger.Instance);
@@ -164,7 +165,7 @@ public class LegacyCommandBridgeTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     [Fact]
     public async Task BrokerUnreachable_ReconcileFaultsWithoutThrowing()
     {
-        await using var bridge = new LegacyCommandBridge(new RabbitMqTransportOptions
+        await using var bridge = new LegacyCommandBridge(new BrokerTransportOptions
         {
             Host = "127.0.0.1", Port = 1, User = "x", Pass = "x"
         }, _legacy, Shared, TimeSpan.FromMilliseconds(200), NullLogger.Instance);
@@ -198,7 +199,7 @@ public class LegacyCommandBridgeTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     private LegacyCommandBridge NewFastBridge() => NewFastBridge(rabbitMq.Username, rabbitMq.Password);
 
     private LegacyCommandBridge NewFastBridge(string user, string password, TimeProvider? clock = null) =>
-        new(new RabbitMqTransportOptions
+        new(new BrokerTransportOptions
         {
             Host = rabbitMq.Host, Port = (ushort)rabbitMq.Port, User = user, Pass = password
         }, _legacy, Shared, TimeSpan.FromMilliseconds(FastIntervalMs), NullLogger.Instance, clock);
