@@ -1,4 +1,4 @@
-using MassTransit;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
@@ -9,19 +9,19 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// <typeparam name="TRequest"></typeparam>
 internal class RoutedCommandClient<TRequest> : IRoutedCommandClient<TRequest> where TRequest : class
 {
-    private readonly IBus _bus;
+    private readonly ICommandRequestClient _requestClient;
     private readonly ILogger<RoutedCommandClient<TRequest>> _logger;
     private readonly IBroadcastServiceAddress _serviceAddress;
 
     /// <summary>
     ///     Configures the command client
     /// </summary>
-    /// <param name="bus"></param>
+    /// <param name="requestClient"></param>
     /// <param name="logger"></param>
     /// <param name="serviceAddress"></param>
-    public RoutedCommandClient(IBus bus, ILogger<RoutedCommandClient<TRequest>> logger, IBroadcastServiceAddress serviceAddress)
+    public RoutedCommandClient(ICommandRequestClient requestClient, ILogger<RoutedCommandClient<TRequest>> logger, IBroadcastServiceAddress serviceAddress)
     {
-        _bus = bus;
+        _requestClient = requestClient;
         _logger = logger;
         _serviceAddress = serviceAddress;
     }
@@ -29,16 +29,14 @@ internal class RoutedCommandClient<TRequest> : IRoutedCommandClient<TRequest> wh
     public async Task<TResponse> GetResponse<TResponse>(string commandAddress, TRequest message, CancellationToken cancellationToken = default,
         TimeSpan? timeout = default) where TResponse : class
     {
-        var requestTimeout = timeout ?? RequestTimeout.Default;
+        var requestTimeout = timeout ?? CommandDefaults.RequestTimeout;
         try
         {
             var prefixedCommandAddress = CacheCommon.ApplyInstancePrefix(_serviceAddress.InstancePrefix, commandAddress);
-            var requestClient = _bus.CreateRequestClient<TRequest>(new Uri($"exchange:{prefixedCommandAddress}?temporary=true"), requestTimeout);
-            var response = await requestClient.GetResponse<TResponse>(message, cancellationToken, requestTimeout)
-                .ConfigureAwait(false);
-            return response.Message;
+            return await _requestClient.RequestAsync<TRequest, TResponse>(CommandTarget.Classic(prefixedCommandAddress),
+                message, new CommandRequestOptions(requestTimeout), cancellationToken).ConfigureAwait(false);
         }
-        catch (RequestTimeoutException e)
+        catch (CommandTimedOutException e)
         {
             throw DistributionTimeoutException.Create(typeof(TRequest).Name, requestTimeout, e);
         }

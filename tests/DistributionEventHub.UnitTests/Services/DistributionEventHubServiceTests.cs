@@ -32,7 +32,7 @@ public class DistributionEventHubServiceTests
             .Returns(Task.CompletedTask);
 
         _sut = new DistributionEventHubService(new Mock<IBus>().Object, serviceAddressMock.Object,
-            _eventsMock.Object);
+            _eventsMock.Object, new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.ICommandRequestClient>().Object);
     }
 
     [Fact]

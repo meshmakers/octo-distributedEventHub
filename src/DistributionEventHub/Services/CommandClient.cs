@@ -1,4 +1,4 @@
-using MassTransit;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Microsoft.Extensions.Logging;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
@@ -9,31 +9,34 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// <typeparam name="TRequest"></typeparam>
 internal class CommandClient<TRequest> : ICommandClient<TRequest> where TRequest : class
 {
-    private readonly IRequestClient<TRequest> _requestClient;
+    private readonly ICommandRequestClient _requestClient;
     private readonly ILogger<CommandClient<TRequest>> _logger;
+    private readonly string _exchangeName;
 
     /// <summary>
     ///     Configures the request client
     /// </summary>
     /// <param name="requestClient"></param>
     /// <param name="logger"></param>
-    public CommandClient(IRequestClient<TRequest> requestClient, ILogger<CommandClient<TRequest>> logger)
+    /// <param name="exchangeName">The prefixed command exchange</param>
+    public CommandClient(ICommandRequestClient requestClient, ILogger<CommandClient<TRequest>> logger,
+        string exchangeName)
     {
         _requestClient = requestClient;
         _logger = logger;
+        _exchangeName = exchangeName;
     }
 
     public async Task<TResponse> GetResponse<TResponse>(TRequest message, CancellationToken cancellationToken = default,
         TimeSpan? timeout = default) where TResponse : class
     {
-        var requestTimeout = timeout ?? RequestTimeout.Default;
+        var requestTimeout = timeout ?? CommandDefaults.RequestTimeout;
         try
         {
-            var response = await _requestClient.GetResponse<TResponse>(message, cancellationToken, requestTimeout)
-                .ConfigureAwait(false);
-            return response.Message;
+            return await _requestClient.RequestAsync<TRequest, TResponse>(CommandTarget.Classic(_exchangeName), message,
+                new CommandRequestOptions(requestTimeout), cancellationToken).ConfigureAwait(false);
         }
-        catch (RequestTimeoutException e)
+        catch (CommandTimedOutException e)
         {
             throw DistributionTimeoutException.Create(typeof(TRequest).Name, requestTimeout, e);
         }

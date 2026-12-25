@@ -57,10 +57,12 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
     public void AddCommandClient<TRequest>(string commandName, TimeSpan? timeout = null)
         where TRequest : class
     {
-        var requestTimeout = timeout ?? RequestTimeout.Default;
+        // The timeout of a call is the one the caller passes, else the default of 30 s (as with the MassTransit client).
+        _ = timeout;
         var prefixedCommandName = CacheCommon.ApplyInstancePrefix(InstancePrefix, commandName);
-        _busConfigurator.AddRequestClient<TRequest>(new Uri($"exchange:{prefixedCommandName}?temporary=true"), requestTimeout);
-        serviceCollection.AddScoped<ICommandClient<TRequest>, CommandClient<TRequest>>();
+        serviceCollection.AddScoped<ICommandClient<TRequest>>(sp => new CommandClient<TRequest>(
+            sp.GetRequiredService<ICommandRequestClient>(), sp.GetRequiredService<ILogger<CommandClient<TRequest>>>(),
+            prefixedCommandName));
     }
     
     public void AddRoutedCommandClient<TRequest>()

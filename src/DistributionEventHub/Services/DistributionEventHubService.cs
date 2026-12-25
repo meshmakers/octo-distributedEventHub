@@ -4,7 +4,7 @@ using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 
 internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress serviceAddress,
-    IEventMessaging events)
+    IEventMessaging events, ICommandRequestClient commandClient)
     : IDistributionEventHubService
 {
     public async Task ScheduleRecurringSendAsync<T>(T message, string destinationQueueAddress,
@@ -63,16 +63,14 @@ internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress se
         CancellationToken cancellationToken = default, TimeSpan? timeout = default)
         where TRequest : class where TResponse : class
     {
-        var requestTimeout = timeout ?? RequestTimeout.Default;
+        var requestTimeout = timeout ?? CommandDefaults.RequestTimeout;
         try
         {
             var prefixedCommandAddress = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, commandAddress);
-            var requestClient = bus.CreateRequestClient<TRequest>(new Uri($"exchange:{prefixedCommandAddress}?temporary=true"), requestTimeout);
-            var response = await requestClient.GetResponse<TResponse>(request, cancellationToken, requestTimeout)
-                .ConfigureAwait(false);
-            return response.Message;
+            return await commandClient.RequestAsync<TRequest, TResponse>(CommandTarget.Classic(prefixedCommandAddress),
+                request, new CommandRequestOptions(requestTimeout), cancellationToken).ConfigureAwait(false);
         }
-        catch (RequestTimeoutException e)
+        catch (CommandTimedOutException e)
         {
             throw DistributionTimeoutException.Create(typeof(TRequest).Name, requestTimeout, e);
         }
@@ -88,34 +86,16 @@ internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress se
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        RequestTimeout requestTimeout = options.Timeout ?? RequestTimeout.Default;
+        var requestTimeout = options.Timeout ?? CommandDefaults.RequestTimeout;
         var prefixedCommandAddress = CacheCommon.ApplyInstancePrefix(serviceAddress.InstancePrefix, commandAddress);
         var sendExchangeName = CacheCommon.GetSharedCommandSendExchangeName(prefixedCommandAddress);
         try
         {
             // Stable send exchange of the shared command topology (see EventHubControl): durable, not auto-delete,
             // so it survives the consumer queue and a mandatory send is returned instead of hitting a 404.
-            var requestClient = bus.CreateRequestClient<TRequest>(
-                new Uri($"exchange:{sendExchangeName}?type=fanout&durable=true&autodelete=false"), requestTimeout);
-            var response = await requestClient.GetResponse<TResponse>(request, x => x.UseExecute(ctx =>
-                    {
-                        if (options.Mandatory && ctx.TryGetPayload<RabbitMqSendContext>(out var rabbitMqSendContext))
-                        {
-                            rabbitMqSendContext.Mandatory = true;
-                        }
-
-                        if (options.TimeToLive is { } timeToLive)
-                        {
-                            ctx.TimeToLive = timeToLive;
-                        }
-
-                        if (!options.Persistent)
-                        {
-                            ctx.Durable = false;
-                        }
-                    }), cancellationToken, requestTimeout)
-                .ConfigureAwait(false);
-            return response.Message;
+            return await commandClient.RequestAsync<TRequest, TResponse>(CommandTarget.Shared(sendExchangeName), request,
+                new CommandRequestOptions(requestTimeout, options.Mandatory, options.TimeToLive, options.Persistent),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -125,30 +105,26 @@ internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress se
         {
             throw CommandNotRoutableException.Create(typeof(TRequest).Name, sendExchangeName, e);
         }
-        catch (RequestTimeoutException e)
+        catch (CommandTimedOutException e)
         {
             throw DistributionTimeoutException.Create(typeof(TRequest).Name, requestTimeout, e);
         }
-        catch (RequestFaultException e)
-        {
-            throw DistributedOperationFailedException.CreateCommandFailed(typeof(TRequest).Name, e);
-        }
         catch (Exception e)
         {
-            // includes an OperationCanceledException that was NOT caused by the caller's token (e.g. bus stopping)
+            // includes a fault of the consumer and an OperationCanceledException that was NOT caused by the caller's
+            // token (e.g. the bus stopping)
             throw DistributedOperationFailedException.CreateCommandFailed(typeof(TRequest).Name, e);
         }
     }
 
     /// <summary>
-    ///     Detects a broker return of a mandatory message (MassTransit <see cref="MessageReturnedException" /> or
-    ///     the RabbitMQ.Client <c>PublishReturnException</c>), also when wrapped as an inner exception.
+    ///     Detects a broker return of a mandatory message (the RabbitMQ.Client <c>PublishReturnException</c>), also when wrapped as an inner exception.
     /// </summary>
     internal static bool IsMessageReturned(Exception exception)
     {
         for (var current = exception; current != null; current = current.InnerException)
         {
-            if (current is MessageReturnedException or RabbitMQ.Client.Exceptions.PublishReturnException)
+            if (current is RabbitMQ.Client.Exceptions.PublishReturnException)
             {
                 return true;
             }
