@@ -207,8 +207,9 @@ internal static class SchedulerJobs
 /// </summary>
 internal static class MassTransitHangfireTypeMap
 {
-    /// <summary>The assembly MassTransit's scheduler types live in: unsigned, version 8.5.12.0.</summary>
-    internal const string MassTransitAssembly = "MassTransit.Hangfire, Version=8.5.12.0, Culture=neutral, PublicKeyToken=null";
+    /// <summary>The assembly MassTransit's scheduler types live in (the package MassTransit.Hangfire ships MassTransit.HangfireIntegration.dll): unsigned, version 8.5.12.0, as the jobs of MassTransit store it.</summary>
+    internal const string MassTransitAssembly =
+        "MassTransit.HangfireIntegration, Version=8.5.12.0, Culture=neutral, PublicKeyToken=null";
 
     private const string Namespace = "MassTransit.HangfireIntegration.";
 
@@ -246,7 +247,7 @@ internal static class MassTransitHangfireTypeMap
         var rest = typeName[(first + 1)..];
         var second = rest.IndexOf(',');
         var assembly = (second < 0 ? rest : rest[..second]).Trim();
-        return assembly == "MassTransit.Hangfire" && FromMassTransit.TryGetValue(name, out var type) ? type : null;
+        return assembly is "MassTransit.HangfireIntegration" && FromMassTransit.TryGetValue(name, out var type) ? type : null;
     }
 
     /// <summary>Installs the translation into Hangfire once per process, around what is configured now.</summary>

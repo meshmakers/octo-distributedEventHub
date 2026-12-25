@@ -89,11 +89,11 @@ public class HangfireSchedulerTests
     {
         MassTransitHangfireTypeMap.Install();
         var stored = new InvocationData(
-            "MassTransit.HangfireIntegration.ScheduleJob, MassTransit.Hangfire, Version=8.3.1.0, Culture=neutral, PublicKeyToken=null",
+            "MassTransit.HangfireIntegration.ScheduleJob, MassTransit.HangfireIntegration, Version=8.3.1.0, Culture=neutral, PublicKeyToken=null",
             "SendMessage",
             JsonSerializer.Serialize(new[]
             {
-                "MassTransit.HangfireIntegration.HangfireRecurringScheduledMessageData, MassTransit.Hangfire, Version=8.3.1.0, Culture=neutral, PublicKeyToken=null",
+                "MassTransit.HangfireIntegration.HangfireRecurringScheduledMessageData, MassTransit.HangfireIntegration, Version=8.3.1.0, Culture=neutral, PublicKeyToken=null",
                 typeof(Hangfire.Server.PerformContext).AssemblyQualifiedName
             }),
             JsonSerializer.Serialize(new string?[] { "{\"DestinationAddress\":\"queue:x\",\"Body\":\"{}\"}", null }));
