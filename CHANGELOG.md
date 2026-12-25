@@ -1,0 +1,77 @@
+# Changelog
+
+All notable changes to the NuGet packages `Meshmakers.Octo.Common.DistributionEventHub` and
+`Meshmakers.Octo.Common.DistributionEventHub.MongoDB`. Versions come from the pipeline, so entries are grouped by work item
+until a release assigns the version.
+
+## Unreleased
+
+### Changed
+
+- **AB#11755** — The hub no longer references MassTransit (version 9 is commercially licensed). Events run on Wolverine
+  (RabbitMQ transport), command consumers and clients on RabbitMQ.Client (`CommandConsumerHost`), the Hangfire scheduler on
+  the command host. The wire format is unchanged: messages are read and written in the MassTransit envelope, and the
+  exchange, queue and binding names of the MassTransit topology are kept, so a process of this release and one of the
+  release before it (MassTransit 8.5.12) exchange events, commands and scheduling commands on the same broker and the same
+  Hangfire.Mongo database (tests: `SchedulerInteropTests`, command and event tests against a real MassTransit 8.5.12 bus).
+  Broker settings stay under the same `DistributionEventHub` keys (`BrokerHost`, `BrokerPort`, `BrokerUser`,
+  `BrokerPassword`); the options type is the hub's own `BrokerTransportOptions`.
+- A command is one trace from the caller to the handler (decision of AB#11755): the request client writes the W3C trace
+  context of its send span (`<exchange> send`, Producer) into the request envelope and the AMQP headers as `MT-Activity-Id`,
+  the header MassTransit 8.5.12 used (the hub adds `MT-Activity-Tracestate`, which MassTransit ignores), and the command host
+  restores it and runs the handler inside the process span (`<queue> process`, Consumer). Both spans are on the new
+  `ActivitySource` `Meshmakers.Octo.DistributionEventHub`; a tracer provider must subscribe to it by name
+  (`AddObservability()` of common-services does). Between a replica on MassTransit 8.5.12 and one of this release the trace
+  is the same in both directions (tests: `CommandTraceTests`). Before, MassTransit's own source `MassTransit` carried these
+  spans; the name changes for dashboards and `OTEL_DOTNET_AUTO_TRACES_ADDITIONAL_SOURCES`. Events keep Wolverine's source
+  `Wolverine`.
+- `AutomaticallyStartBusDuringStartup` starts the event host only; command consumers start with
+  `IEventHubControl.StartAsync` as before. A failed start is recorded in the health check `masstransit-bus`
+  (`data.StartFailed`, `data.StartError`), which the adapter's endpoint monitor reports as a problem.
+
+### Breaking
+
+- The MassTransit saga API is removed: `IDistributionEventHubConfiguration.AddSagaStateMachine`,
+  `TenantSagaStateMachineInstance` and the saga repository. No repository of the platform used them.
+- `ITenantResolver.GetRepositoryNameAsync(ConsumeContext)` is removed (it needed a MassTransit type).
+- `bus.Send` / `EndpointConvention` of MassTransit no longer exist in consuming code: send through
+  `IDistributionEventHubService` (`SendAsync`, `PublishAsync`) and the command clients. Consuming projects that referenced
+  MassTransit types through the hub add the package themselves (tests that pin the wire format reference
+  `MassTransit.RabbitMQ` 8.5.12 test-only).
+- Package dependencies of `Meshmakers.Octo.Common.DistributionEventHub` change: `MassTransit.RabbitMQ` and
+  `MassTransit.Hangfire` are removed; `Hangfire.Core`, `WolverineFx.RabbitMQ` and
+  `Microsoft.Extensions.Diagnostics.HealthChecks` are added. The `buildTransitive` targets of the package strip the Wolverine
+  analyzers and source generator from consuming projects. A consumer that used MassTransit types only through the hub no
+  longer compiles and must reference the MassTransit package itself (or drop the usage).
+- The public constructor `EndpointHandle(HostReceiveEndpointHandle)` is removed (it needed a MassTransit type).
+  `EndpointHandle` is now extendable for test doubles of `IEventHubControl`: it has a protected parameterless constructor,
+  virtual members (`WaitUntilReadyAsync`, `DisposeAsync`) and the new virtual property `QueueName`.
+
+### Added
+
+- `HangfireSchedulerEndpointOptions` (namespace `Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options`), public:
+  the queue name of the Hangfire scheduler, `{instance}-hangfire` (`QueueName`), set by `AddHangfireMessageScheduler`.
+
+### Fixed
+
+- A command consumer registered exclusive by design (`CommandConsumerOptions.ExclusiveByDesign`) keeps the binding of its
+  queue to the exchange of the message type, as under MassTransit. A message that is published (not sent to the command
+  address), such as the notifications of identity-services and common-services, reaches such an endpoint again
+  (`ExclusiveByDesignCommandTests`).
+- A scheduled message fired by Hangfire is a complete MassTransit envelope that a Wolverine listener reads: `headers` is an
+  object and `sourceAddress` names the scheduler endpoint (`rabbitmq://host/[vhost/]{prefix}-hangfire`). The envelope stored
+  by `ScheduleRecurringSendAsync` had `"headers": null`, which Wolverine's MassTransit interop cannot read (a
+  `NullReferenceException` in `MassTransitEnvelope.TransferData`), so every fired message ended in the error queue of its
+  listener. The envelope is completed when the job is stored and again when it fires, so jobs already stored with `null`
+  fire correctly after the update (tests: `SchedulerInteropTests` with a real Wolverine listener, `HangfireSchedulerTests`).
+
+### Known limitations
+
+- Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.
+- One-off, pause and resume scheduling commands of MassTransit.Hangfire are not handled by the new scheduler; a message of
+  such a type ends in `{queue}_skipped`.
+- Wolverine's analyzer and source generator are kept out of consuming projects through `buildTransitive` removal; a project
+  that needs them adds the package itself.
+- `Fault<T>` messages are no longer published for events.
+- Modbus and Dilos adapters are out of this migration.
+- The health check keeps its name `masstransit-bus` (Refinery Studio finds it by that title).

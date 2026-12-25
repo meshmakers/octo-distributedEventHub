@@ -6,12 +6,16 @@ applies_to: src/**
 
 This documentation describes the implementation and usage of the DistributionEventHub for OctoMesh services.
 
-## Note on MassTransit
+## Note on MassTransit and Wolverine
 
-This project uses **MassTransit v8.x**. MassTransit v9 has been commercialized and requires a paid license.
-
-We are staying on v8 and monitoring the development of **OpenTransit** as a potential open-source alternative:
-- [OpenTransit Documentation](https://opentransitlab.github.io/OpenTransit/docs/documentation.html)
+Since AB#11755 this library does not reference MassTransit any more: MassTransit v9 has been commercialized and requires a
+paid license. Events run on **Wolverine** (RabbitMQ transport), command consumers and clients on **RabbitMQ.Client**
+(`CommandConsumerHost`), the Hangfire scheduler on the command host. The wire format is unchanged: messages are read and
+written in the MassTransit envelope (`MassTransitEnvelopeCodec`) and the exchange, queue and binding names of the
+MassTransit topology are kept, so a process of this release and one of the release before it (MassTransit 8.5.12) exchange
+events, commands and scheduling commands on the same broker. Names that still say MassTransit (the health check
+`masstransit-bus`, the exchanges `{prefix}-MassTransit.Scheduling:*`, the Hangfire job type
+`MassTransit.HangfireIntegration.ScheduleJob`) are wire or compatibility names, not a dependency.
 
 ---
 
@@ -411,13 +415,12 @@ catch (DistributedOperationFailedException) { /* consumer faulted / send failed 
 
 | Entity | Name | Flags | Why |
 |---|---|---|---|
-| Queue | `{prefix}-{commandName}` | durable, auto-delete, **non-exclusive** | MassTransit forces `exclusive` on every non-durable auto-delete queue (`BrokerTopologyBuilder.QueueDeclare`), so a second process would fail with `RESOURCE_LOCKED` and its endpoint would never become ready. Durable + auto-delete is non-exclusive and is still removed when the last consumer leaves (graceful stop, or broker-detected dead connection). |
+| Queue | `{prefix}-{commandName}` | durable, auto-delete, **non-exclusive** | The classic command queues (as MassTransit 8.x declared them) are non-durable auto-delete queues, which RabbitMQ treats as exclusive to one connection here, so a second process would fail with `RESOURCE_LOCKED` and its endpoint would never become ready. Durable + auto-delete is non-exclusive and is still removed when the last consumer leaves (graceful stop, or broker-detected dead connection). |
 | Send exchange | `{prefix}-{commandName}::send` (fanout) | durable, **not** auto-delete | Stable target for senders. The endpoint's own exchange is auto-deleted together with the queue; publishing to a deleted exchange closes the channel (404) and the next send took ~6 s to recover. A `mandatory` send to the stable exchange with no bound queue is returned within milliseconds. |
-| Endpoint exchange | `{prefix}-{commandName}` | durable, auto-delete | MassTransit's per-endpoint exchange; not used by senders. |
+| Endpoint exchange | `{prefix}-{commandName}` | durable, auto-delete | The per-endpoint exchange of the MassTransit topology, kept so that old and new processes bind the same names; not used by senders. |
 
-**`mandatory` and publisher confirms.** MassTransit 8.5.x (checked with 8.5.10) enables RabbitMQ publisher confirmation by default
-(`ConfigurationHostSettings.PublisherConfirmation = true`), which is what surfaces a `basic.return` as an exception.
-No bus configuration change is needed. Measured on a local RabbitMQ container: round trip p50 0.91 ms (non-mandatory)
+**`mandatory` and publisher confirms.** The command client publishes with RabbitMQ publisher confirmation (as MassTransit 8.5.x
+did), which is what surfaces a `basic.return` as an exception. Measured on a local RabbitMQ container: round trip p50 0.91 ms (non-mandatory)
 vs 0.95 ms (mandatory); return without a bound queue 0–2 ms (integration test `CommandSendOptionsTests`).
 
 **Retry.** The bus-level `UseMessageRetry(1s, 5s, 15s)` also wraps dynamically connected endpoints: a handler that
@@ -447,11 +450,11 @@ broker redelivers it with `redelivered = true`).
 **Cancellation.** The options send overload re-throws `OperationCanceledException` only for the caller's token; a
 cancellation from elsewhere (e.g. the bus is stopping) is wrapped in `DistributedOperationFailedException`.
 
-**Logging of mandatory returns.** MassTransit itself logs a broker return as `ERROR SendTransport: S-FAULT …::send`
-(category `MassTransit`). It is an expected outcome for CK methods (no handler); filter or lower that category in the
-host's logging configuration if the noise matters. Callers get `CommandNotRoutableException`.
+**Mandatory returns.** A broker return is an expected outcome for CK methods (no handler): callers get
+`CommandNotRoutableException`, and the hub logs no error of its own for it (MassTransit logged `ERROR SendTransport: S-FAULT
+…::send`; processes of the release before still do, on their side).
 
-**Legacy endpoints are exclusive.** The same MassTransit rule makes the classic `AddCommandConsumer(name)` endpoints
+**Legacy endpoints are exclusive.** The same rule (kept from the MassTransit topology) makes the classic `AddCommandConsumer(name)` endpoints
 (`Temporary = true`) and the legacy dynamic `RegisterCommandConsumer(name, handler)` queues **exclusive** at the broker:
 only one process consumes a given command name at a time; other replicas retry the declaration until the owner's
 connection is gone. This is deprecated (one warning per command name and process); see the next section
@@ -533,9 +536,9 @@ kind of classic probe by state (`LegacyClassicProbe`):
 So a bridge writes at most one error pair when it starts and none in the steady state, independent of the number of
 replicas. The passive declare stays where the classic queue may well exist: during a migration rollout the old replica must
 not receive probe messages. A routed probe reaches a classic consumer only when one appeared while the bridge was bound
-(rollback), once per detection; it is transient, carries `expiration: 0` and a MassTransit envelope of a message type no
+(rollback), once per detection; it is transient, carries `expiration: 0` and a MassTransit-format envelope of a message type no
 consumer handles (`urn:message:Meshmakers.Octo.Common.DistributionEventHub:LegacyCommandBridgeProbe`), so a classic
-MassTransit endpoint skips it rather than faulting, and it does not stay in a queue without a consumer.
+endpoint of the release before (MassTransit) skips it rather than faulting, and it does not stay in a queue without a consumer.
 
 Publishing to the default exchange needs write permission on `amq.default`. The core services' broker user has it; the
 restricted adapter user does not. When the broker refuses the publish (403 ACCESS_REFUSED, one error line) the
@@ -553,8 +556,8 @@ number of shared consumers changes at the same time — which is what a Kubernet
 pod becomes ready, then a migrated pod is terminated). `LegacyProbeInterval` scales both values.
 
 **One bridge per migrated command.** A service may migrate several commands (bot-services migrates six). Each migrated
-command gets its own bridge; for the DI registrations they are all started and stopped by one bus observer
-(`LegacyCommandBridgeObserver`), because MassTransit's `AddBusObserver` keeps only one registration per observer type. Up to
+command gets its own bridge; for the DI registrations they are all started and stopped by one lifecycle hook
+(`LegacyCommandBridgeHook`, `IEventHubLifecycleHook`: after the command host started, before it stops). Up to
 event hub 3.5.64 each migrated command registered its own observer of the same type, so only the **first** migrated command
 of a process served classic senders and the others timed out. Use a release with the fix before migrating more
 than one command per service; `LegacyCommandMigrationTests.SeveralMigratedCommandsInOneProcess_EachServesClassicSenders_EachProcessedOnce_ExclusiveByDesignUnaffected`
@@ -801,7 +804,7 @@ public class ScheduledJobService
 ### Consuming recurring ticks: latest-only consumers
 
 A recurring send is delivered into a **durable** queue. While its consumer is down, the ticks pile up,
-and a plain consumer then handles all of them at once — up to MassTransit's default prefetch
+and a plain consumer then handles all of them at once — up to the default prefetch of the endpoint
 (processor count × 2) in parallel. For periodic work (cron pipeline triggers) a backlog of N ticks is
 worth exactly one run. Register such consumers at runtime with `RoutedEventConsumerOptions.LatestOnly`:
 
@@ -847,15 +850,15 @@ Further notes from the review of that change:
 - A delivery is only skipped while a newer message is still in the queue, and nothing is acknowledged
   before the handler finishes, so a crash never loses the last tick: the unacknowledged delivery is
   requeued and coalesced against whatever is waiting when it is redelivered (at worst one extra run).
-- The count is read through MassTransit's RabbitMQ payloads (`ChannelContext`, `ReceiveSettings`). If a
-  MassTransit upgrade removes them, coalescing silently falls back to handling every message (still one
-  at a time). `RoutedEventLatestOnlyTests` (RabbitMQ Testcontainer) is the guard for such upgrades.
+- The count is read by the event host with a passive declare on its own RabbitMQ channel
+  (`IEventMessaging.GetPendingMessageCountAsync`). If it cannot be read, coalescing falls back to handling every message
+  (still one at a time). `RoutedEventLatestOnlyTests` (RabbitMQ Testcontainer) is the guard.
 - A passive declare of a missing queue closes the channel (404). The queue being consumed always exists,
-  unless it is deleted while the consumer runs — then RabbitMQ cancels the consumer anyway and MassTransit
+  unless it is deleted while the consumer runs — then RabbitMQ cancels the consumer anyway and the event host
   recovers the channel and endpoint.
 
-Note on `SchedulingMissedEventPolicy`: MassTransit.Hangfire 8.5.x registers recurring jobs with only a
-time zone (`RecurringJobOptions { TimeZone }`); the misfire policy is not passed to Hangfire. It would only
+Note on `SchedulingMissedEventPolicy`: the scheduler registers recurring jobs with only a
+time zone (`RecurringJobOptions { TimeZone }`), as MassTransit.Hangfire 8.5.x did; the misfire policy is not passed to Hangfire. It would only
 concern ticks missed while the **scheduler** is down anyway — not ticks buffered while the consumer is down.
 
 ---
@@ -899,27 +902,19 @@ public async Task<GetUserResponse?> GetUserSafe(string userId)
 
 ## Recovery after a broker outage
 
-MassTransit retries an **unreachable** broker for ever. When the broker is reachable but **refuses the login**
-(`ACCESS_REFUSED`), MassTransit 8.5.x ends the receive loop of the endpoint for good and logs
-`ReceiveTransport Cannot Retry`. A failing broker refuses valid logins too, for example when its user store is broken.
+Since AB#11755 the event host (Wolverine) and the command host (own AMQP code) supervise their endpoints themselves; there is
+no MassTransit bus and no `EndpointRecoverySupervisor` any more. A failing broker may be unreachable or refuse valid
+logins (`ACCESS_REFUSED`, for example when its user store is broken); both hosts retry for ever and never restart the
+process:
 
-`EndpointRecoverySupervisor` restarts such endpoints inside the process. It is always on and needs no code or
-configuration in the consuming service:
-
-- It covers the endpoints configured at start, the ones registered later through `IEventHubControl` and the reply
-  endpoint of the command clients. The endpoints keep their consumers.
-- While endpoints are given up it checks the login with **one** connection per round, whatever the number of endpoints.
-  The pause grows from 5 to 60 seconds (shortened by up to a quarter at random); there is no last attempt. Only when the
-  login works are the endpoints stopped and started. Wrong credentials therefore cost about one login per minute.
-- It starts nothing once the bus stops or the `EndpointHandle` of the endpoint is disposed.
-- It supervises a **started** bus. When `IEventHubControl.StartAsync` itself fails, the caller gets the exception and owns
-  the next attempt. MassTransit skips faulted endpoints in that next start, so `StartAsync` can succeed while the login
-  is still refused; the supervisor restarts them once it works. The same holds for a bus stopped and started during the
-  outage, also when the broker was only unreachable.
-- When a restarted endpoint waits for something else, such as an exclusive queue another replica holds, MassTransit
-  retries it as usual and it does not count as faulted any more. `EndpointHandle.WaitUntilReadyAsync` also still throws when the first login of a new endpoint is
-  refused; the endpoint recovers later if the handle is kept.
-- It never restarts the process.
+- Each host logs in with **one** connection per round, whatever the number of its endpoints. The pause grows from 5 to
+  60 seconds (shortened by up to a quarter at random); there is no last attempt. Wrong credentials therefore cost about
+  one login per minute and host.
+- The endpoints keep their consumers; endpoints registered later through `IEventHubControl` and the reply endpoint of
+  the command clients are covered.
+- Nothing is started once the hub stops or the `EndpointHandle` of the endpoint is disposed.
+- `IEventHubControl.StartAsync` throws when the first login of a new endpoint is refused; the endpoint recovers later if
+  the handle is kept.
 
 Messages: a durable queue keeps what was sent during the outage. Commands to a temporary (exclusive) queue fail or time
 out for their sender, and broadcasts sent during the outage are lost, as with every lost connection.
@@ -928,16 +923,42 @@ out for their sender, and broadcasts sent during the outage are lost, as with ev
 |---|---|
 | Log, Error, once per outage and endpoint | `Receive endpoint faulted: {EndpointName} ({Reason})` |
 | Log, Information | `Receive endpoint recovered: {EndpointName} after {Duration}` |
-| Log, Information | `Receive endpoint is retried by MassTransit again: {EndpointName} ({Reason})` |
-| Log, Warning, once per round | `Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}` |
+| Log, Warning, once per round and host | `Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}` |
 | Meter | `Meshmakers.Octo.DistributionEventHub`; exported only if the process adds it to its meter provider |
-| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery or when MassTransit retries again |
+| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery |
 | Counters | `octo.eventhub.endpoint.faults`, `octo.eventhub.endpoint.recoveries` |
 | Health check | `EventHubEndpoints`: Degraded, names the faulted endpoints; tag `eventhub`, not `ready` |
+| Health check | `masstransit-bus`: Unhealthy when an endpoint of the event host or command host does not consume, `data.Endpoints` = address -> `{ Status, Description }`; tag `masstransit`, plus `ready` only with `AutomaticallyStartBusDuringStartup` |
 
-The metrics have the label `endpoint`: the queue name without its random part (`*`), and `bus` for the reply endpoint.
-Alerts match the log texts and metric names: do not change them without the alerts. The health check stays Degraded and
-without the `ready` tag on purpose: a broker outage must not take a service out of the load balancer or restart it.
+The metrics have the label `endpoint`: the queue name without its random part, and `bus` for the reply endpoint.
+Alerts match the log texts and metric names: do not change them without the alerts. `EventHubEndpoints` stays Degraded
+and without the `ready` tag on purpose: a broker outage must not take a service out of the load balancer or restart it.
+
+**The name `masstransit-bus` is kept for compatibility.** Refinery Studio finds the check by that title and reads
+`data.Endpoints` (`service-health-detail.component.ts`); `EventHubBusHealthCheckTests` pins name, tags and data shape.
+A hub that is not started reports Unhealthy with `data.Started = false` and an empty `Endpoints` (consumers such as the
+adapter's `MessageEndpointMonitor` do not judge it as an outage).
+
+### Command endpoints (command consumer host)
+
+Command consumers (`AddCommandConsumer`, `RegisterCommandConsumer`) do not run on MassTransit any more (AB#11755): the
+`CommandConsumerHost` consumes them on RabbitMQ.Client with **one connection** for all command endpoints of the process
+(one consumer channel and one answer channel per endpoint). Messages are read from and answered in the MassTransit
+envelope (`MassTransitEnvelopeCodec`), so requesters and responders of MassTransit 8.5.x and of this library understand
+each other. Per delivery: three retries after 1, 5 and 15 seconds (`RetryAttempt` in `CommandDeliveryInfo`), then the
+fault goes to the requester and the message to `{queue}_error`; a message of an unhandled type goes to `{queue}_skipped`;
+`SuppressFaults` swallows the fault. The host supervises itself as the event host does:
+
+- A lost connection or channel, an unreachable broker or a refused login is retried for ever, pauses 5 to 60 seconds
+  (shortened by up to a quarter at random), one login per round for all endpoints; the endpoints keep their handlers.
+  After the recovery each queue has exactly one consumer (the old connection is closed before the next login).
+- An unreachable broker logs one `Receive endpoint stopped: {EndpointName} (broker not reachable)` (Warning) per
+  endpoint and outage; a refused login (or any other failure of an endpoint) one
+  `Receive endpoint faulted: {EndpointName} ({Reason})` (Error) and the endpoint is listed by `EventHubEndpoints`.
+- `IEventHubControl.StartAsync` returns when every endpoint made its first attempt, like the bus did; it does not fail
+  on a broker that is down. `EndpointHandle.DisposeAsync` removes an endpoint for good, also during an outage.
+- Tests: `EndpointRecoveryTests` (broker stopped and started, connections lost while the broker runs, refused login,
+  endpoint removed during the outage).
 
 ---
 
@@ -969,9 +990,9 @@ without the `ready` tag on purpose: a broker outage must not take a service out 
 | `RepositoryAllowInsecureTls` | `bool` | `false` | Allow insecure TLS |
 | `DatabaseAuthenticationSource` | `string` | `admin` | MongoDB auth database |
 
-**Broker credentials.** When `BrokerUser` or `BrokerPassword` is null or whitespace, MassTransit 8.5.x (checked with 8.5.10) does not
-apply it and the RabbitMQ client default stays (`ConnectionFactory.DefaultUser`/`DefaultPass`, both `guest`); user and password
-are decided independently. The connections the library opens itself next to the bus (the legacy command bridge, the Hangfire
+**Broker credentials.** When `BrokerUser` or `BrokerPassword` is null or whitespace, the library does not
+apply it (as MassTransit 8.5.x did) and the RabbitMQ client default stays (`ConnectionFactory.DefaultUser`/`DefaultPass`, both `guest`); user and password
+are decided independently. The connections the library opens itself next to the hosts (the legacy command bridge, the Hangfire
 legacy binding cleanup) are built by `BrokerConnectionFactory` with exactly this rule, so they always connect as the same user
 as the bus. Every new direct `ConnectionFactory` in the library uses `BrokerConnectionFactory.Create`.
 
@@ -1073,3 +1094,14 @@ Run the integration suite as the adapter user: `OCTO_DEH_IT_AS_ADAPTER=1 dotnet 
 `CommandDeliveryTests` and `CommandSendOptionsTests` use `octo::method::` command names on purpose (they test the CK method topology), so
 they need the core user and crash the test host as the adapter user. Every other broker test passes as the adapter user (51 tests on
 2026-11-07: shared, exclusive, migrating and routed commands, topic exchanges, broadcast events, legacy bridge).
+
+## Breaking changes of the Wolverine migration (AB#11755)
+
+* The MassTransit saga API is gone from the public surface: `IDistributionEventHubConfiguration.AddSagaStateMachine`,
+  `TenantSagaStateMachineInstance` and the saga repository of the hub. No repository of the platform used them; the
+  `SampleServiceMars` state machine is removed with them.
+* `ITenantResolver` (the tenant to repository name mapping of the distributed cache) stays, without the
+  `GetRepositoryNameAsync(ConsumeContext)` overload, which needed a MassTransit type.
+* The options type of every broker connection the library opens is the hub's own `BrokerTransportOptions`, filled from the
+  same `DistributionEventHub` keys as before (`BrokerHost`, `BrokerPort`, `BrokerUser`, `BrokerPassword`); existing
+  appsettings and helm values keep working (`BrokerTransportOptionsBindingTests`).

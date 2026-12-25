@@ -1,5 +1,5 @@
 using FluentAssertions;
-using MassTransit;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.Logging;
@@ -10,15 +10,15 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.UnitTests.Services;
 
 public class CommandClientTests
 {
-    private readonly Mock<IRequestClient<TestRequest>> _requestClientMock;
+    private readonly Mock<ICommandRequestClient> _requestClientMock;
     private readonly Mock<ILogger<CommandClient<TestRequest>>> _loggerMock;
     private readonly CommandClient<TestRequest> _sut;
 
     public CommandClientTests()
     {
-        _requestClientMock = new Mock<IRequestClient<TestRequest>>();
+        _requestClientMock = new Mock<ICommandRequestClient>();
         _loggerMock = new Mock<ILogger<CommandClient<TestRequest>>>();
-        _sut = new CommandClient<TestRequest>(_requestClientMock.Object, _loggerMock.Object);
+        _sut = new CommandClient<TestRequest>(_requestClientMock.Object, _loggerMock.Object, "test-cmd");
     }
 
     [Fact]
@@ -27,12 +27,10 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         var expectedResponse = new TestResponse { Result = "success" };
-        var responseMock = new Mock<Response<TestResponse>>();
-        responseMock.Setup(r => r.Message).Returns(expectedResponse);
 
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
-            .ReturnsAsync(responseMock.Object);
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(expectedResponse);
 
         // Act
         var result = await _sut.GetResponse<TestResponse>(request, TestContext.Current.CancellationToken);
@@ -47,13 +45,11 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         var expectedResponse = new TestResponse { Result = "success" };
-        var responseMock = new Mock<Response<TestResponse>>();
-        responseMock.Setup(r => r.Message).Returns(expectedResponse);
         var timeout = TimeSpan.FromSeconds(60);
 
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
-            .ReturnsAsync(responseMock.Object);
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(expectedResponse);
 
         // Act
         var result = await _sut.GetResponse<TestResponse>(request, TestContext.Current.CancellationToken, timeout);
@@ -61,7 +57,7 @@ public class CommandClientTests
         // Assert
         result.Should().BeEquivalentTo(expectedResponse);
         _requestClientMock.Verify(
-            c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()),
+            c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
@@ -71,8 +67,8 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
-            .ThrowsAsync(new RequestTimeoutException("Timeout"));
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new CommandTimedOutException("TestRequest", TimeSpan.FromSeconds(30)));
 
         // Act & Assert
         await _sut.Invoking(s => s.GetResponse<TestResponse>(request, TestContext.Current.CancellationToken))
@@ -85,7 +81,7 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("Some error"));
 
         // Act & Assert
@@ -99,12 +95,10 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         var expectedResponse = new TestResponse { Result = "success" };
-        var responseMock = new Mock<Response<TestResponse>>();
-        responseMock.Setup(r => r.Message).Returns(expectedResponse);
 
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
-            .ReturnsAsync(responseMock.Object);
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(expectedResponse);
 
         // Act
         var result = await _sut.GetResponseWithRetry<TestResponse>(request, retryCount: 3, cancellationToken: TestContext.Current.CancellationToken);
@@ -112,7 +106,7 @@ public class CommandClientTests
         // Assert
         result.Should().BeEquivalentTo(expectedResponse);
         _requestClientMock.Verify(
-            c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()),
+            c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
@@ -122,18 +116,16 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         var expectedResponse = new TestResponse { Result = "success" };
-        var responseMock = new Mock<Response<TestResponse>>();
-        responseMock.Setup(r => r.Message).Returns(expectedResponse);
 
         var callCount = 0;
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 callCount++;
                 if (callCount < 3)
-                    throw new RequestTimeoutException("Timeout");
-                return Task.FromResult(responseMock.Object);
+                    throw new CommandTimedOutException("TestRequest", TimeSpan.FromSeconds(30));
+                return Task.FromResult(expectedResponse);
             });
 
         // Act
@@ -150,8 +142,8 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
-            .ThrowsAsync(new RequestTimeoutException("Timeout"));
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new CommandTimedOutException("TestRequest", TimeSpan.FromSeconds(30)));
 
         // Act & Assert
         await _sut.Invoking(s => s.GetResponseWithRetry<TestResponse>(request, retryCount: 3, cancellationToken: TestContext.Current.CancellationToken))
@@ -166,11 +158,11 @@ public class CommandClientTests
         var request = new TestRequest { Value = "test" };
         var callCount = 0;
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, It.IsAny<CancellationToken>(), It.IsAny<RequestTimeout>()))
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 callCount++;
-                throw new RequestTimeoutException("Timeout");
+                throw new CommandTimedOutException("TestRequest", TimeSpan.FromSeconds(30));
             });
 
         // Act & Assert
@@ -186,13 +178,11 @@ public class CommandClientTests
         // Arrange
         var request = new TestRequest { Value = "test" };
         var expectedResponse = new TestResponse { Result = "success" };
-        var responseMock = new Mock<Response<TestResponse>>();
-        responseMock.Setup(r => r.Message).Returns(expectedResponse);
         var cts = new CancellationTokenSource();
 
         _requestClientMock
-            .Setup(c => c.GetResponse<TestResponse>(request, cts.Token, It.IsAny<RequestTimeout>()))
-            .ReturnsAsync(responseMock.Object);
+            .Setup(c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), cts.Token))
+            .ReturnsAsync(expectedResponse);
 
         // Act
         var result = await _sut.GetResponse<TestResponse>(request, cts.Token);
@@ -200,7 +190,7 @@ public class CommandClientTests
         // Assert
         result.Should().BeEquivalentTo(expectedResponse);
         _requestClientMock.Verify(
-            c => c.GetResponse<TestResponse>(request, cts.Token, It.IsAny<RequestTimeout>()),
+            c => c.RequestAsync<TestRequest, TestResponse>(It.IsAny<CommandTarget>(), request, It.IsAny<CommandRequestOptions>(), cts.Token),
             Times.Once);
     }
 }

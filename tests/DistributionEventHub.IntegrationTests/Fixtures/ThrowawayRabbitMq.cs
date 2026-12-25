@@ -34,18 +34,28 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
 
     public static async Task<ThrowawayRabbitMq> StartAsync()
     {
-        var broker = new ThrowawayRabbitMq(GetFreePort());
-        try
+        // The chosen port can be taken by another process between the choice and Docker's bind (a test of another
+        // lane, an outgoing connection of this machine): that is no failure of the code under test, so the start
+        // chooses another port, up to three times.
+        for (var attempt = 1;; attempt++)
         {
-            await broker._container.StartAsync();
-            await broker.ControlAsync("add_user", VictimUser, VictimPassword);
-            await broker.ControlAsync("set_permissions", "-p", "/", VictimUser, ".*", ".*", ".*");
-            return broker;
-        }
-        catch
-        {
-            await broker.DisposeAsync();
-            throw;
+            var broker = new ThrowawayRabbitMq(GetFreePort());
+            try
+            {
+                await broker._container.StartAsync();
+                await broker.ControlAsync("add_user", VictimUser, VictimPassword);
+                await broker.ControlAsync("set_permissions", "-p", "/", VictimUser, ".*", ".*", ".*");
+                return broker;
+            }
+            catch (Exception e) when (attempt < 3 && e.ToString().Contains("address already in use", StringComparison.Ordinal))
+            {
+                await broker.DisposeAsync();
+            }
+            catch
+            {
+                await broker.DisposeAsync();
+                throw;
+            }
         }
     }
 
@@ -54,6 +64,20 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
     {
         await ControlAsync("change_password", VictimUser, "another-password");
         await ControlAsync("close_all_connections", "refused login test");
+    }
+
+    /// <summary>Closes every connection of the victim at the broker (as a dropped network does); logins stay accepted.</summary>
+    public async Task CloseVictimConnectionsAsync()
+    {
+        var listed = await _container.ExecAsync(["rabbitmqctl", "list_connections", "user", "pid", "--no-table-headers"]);
+        foreach (var line in listed.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var columns = line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (columns.Length == 2 && columns[0] == VictimUser)
+            {
+                await ControlAsync("close_connection", columns[1], "connection lost test");
+            }
+        }
     }
 
     public Task AcceptVictimLoginsAsync() => ControlAsync("change_password", VictimUser, VictimPassword);
@@ -73,6 +97,20 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
         return (stdout + stderr).Split($"login refused: user '{VictimUser}'").Length - 1;
     }
 
+    /// <summary>Number of logins of the victim the broker accepted so far, that is, of connections it opened for it.</summary>
+    public async Task<int> CountVictimConnectionsOpenedAsync()
+    {
+        var (stdout, stderr) = await _container.GetLogsAsync();
+        return (stdout + stderr).Split($"user '{VictimUser}' authenticated").Length - 1;
+    }
+
+    /// <summary>Name, ready messages and consumers of every queue, to explain a failed assertion.</summary>
+    public async Task<string> ListQueuesAsync()
+    {
+        var result = await _container.ExecAsync(["rabbitmqctl", "list_queues", "name", "messages", "consumers"]);
+        return result.Stdout.Replace("\n", " | ");
+    }
+
     public ValueTask DisposeAsync() => _container.DisposeAsync();
 
     private async Task ControlAsync(params string[] arguments)
@@ -87,7 +125,8 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
 
     private static int GetFreePort()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        // Docker binds the port on every address: the port is chosen the same way.
+        using var listener = new TcpListener(IPAddress.Any, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }

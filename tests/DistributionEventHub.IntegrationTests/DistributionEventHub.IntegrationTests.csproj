@@ -23,6 +23,9 @@
         <PackageReference Include="FluentAssertions" Version="8.11.0" />
         <PackageReference Include="Testcontainers.RabbitMq" Version="4.17.0" />
         <PackageReference Include="Testcontainers.MongoDb" Version="4.17.0" />
+        <PackageReference Include="Hangfire.Mongo" Version="1.16.2" />
+        <!-- Test-only: the old MassTransit 8.5.12 side of the interop tests; the hub itself has no MassTransit reference. -->
+        <PackageReference Include="MassTransit.RabbitMQ" Version="8.5.12" />
         <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.15" />
         <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.15" />
         <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.1" />
@@ -35,6 +38,10 @@
     <ItemGroup>
         <ProjectReference Include="..\..\src\DistributionEventHub\DistributionEventHub.csproj" />
         <ProjectReference Include="..\..\src\DistributionEventHub.MongoDB\DistributionEventHub.MongoDB.csproj" />
+        <!-- The scheduler of the release before AB#11755 (MassTransit 8.5.12 + MassTransit.Hangfire), run as a child
+             process by the scheduler interop tests: built with this project, never referenced. -->
+        <ProjectReference Include="..\DistributionEventHub.OldSchedulerHost\DistributionEventHub.OldSchedulerHost.csproj"
+                          ReferenceOutputAssembly="false" />
     </ItemGroup>
 
 </Project>

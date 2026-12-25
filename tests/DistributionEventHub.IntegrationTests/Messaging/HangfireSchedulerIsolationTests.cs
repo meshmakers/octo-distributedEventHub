@@ -212,14 +212,6 @@ public class HangfireSchedulerIsolationTests(RabbitMqFixture rabbitMq) : IAsyncL
             config.AddHangfireMessageScheduler();
         });
 
-        // MassTransit's own observer starts a Hangfire server and needs a JobStorage; the recorder
-        // replaces Hangfire, so it is not needed here.
-        foreach (var d in services.Where(d => d.ServiceType == typeof(IBusObserver) &&
-                                              d.ImplementationType?.Name == "HangfireBusObserver").ToList())
-        {
-            services.Remove(d);
-        }
-
         var provider = services.BuildServiceProvider();
         _providers.Add(provider);
         await provider.GetRequiredService<IEventHubControl>().StartAsync();

@@ -197,11 +197,6 @@ public class MongoDbCachingTests : IAsyncLifetime
 
 public class TestTenantResolver : ITenantResolver
 {
-    public Task<string> GetRepositoryNameAsync(MassTransit.ConsumeContext consumeContext)
-    {
-        return Task.FromResult("test-cache-repo");
-    }
-
     public Task<string> GetRepositoryNameAsync(string tenantId)
     {
         return Task.FromResult($"cache-{tenantId}");

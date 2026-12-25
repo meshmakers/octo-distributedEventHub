@@ -1,5 +1,3 @@
-using MassTransit;
-
 namespace Meshmakers.Octo.Common.DistributionEventHub;
 
 /// <summary>
@@ -19,9 +17,9 @@ public class DistributionTimeoutException : DistributionException
     {
     }
 
-    internal static DistributionTimeoutException Create(string commandName, RequestTimeout requestTimeout, Exception inner)
+    internal static DistributionTimeoutException Create(string commandName, TimeSpan requestTimeout, Exception inner)
     {
         return new DistributionTimeoutException(
-            $"Command {commandName} timed out after {requestTimeout.Value.TotalSeconds} seconds.", inner);
+            $"Command {commandName} timed out after {requestTimeout.TotalSeconds} seconds.", inner);
     }
 }

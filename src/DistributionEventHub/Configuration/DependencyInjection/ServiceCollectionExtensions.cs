@@ -1,8 +1,9 @@
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.DependencyInjection;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas.Defaults;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
@@ -28,7 +29,7 @@ public static class ServiceCollectionExtensions
     /// </param>
     /// <param name="configurationAction">Basic configuration of the distribution event hub.</param>
     /// <returns>
-    ///     The <see cref="T:Microsoft.SagaRegistrationConfiguratorExtensions.DependencyInjection.IServiceCollection" /> so that additional calls
+    ///     The <see cref="T:Microsoft.Extensions.DependencyInjection.IServiceCollection" /> so that additional calls
     ///     can
     ///     be chained.
     /// </returns>
@@ -49,7 +50,7 @@ public static class ServiceCollectionExtensions
     /// <param name="services">The current service collection</param>
     /// <param name="configurationAction">Basic configuration of the distribution event hub.</param>
     /// <returns>
-    ///     The <see cref="T:Microsoft.SagaRegistrationConfiguratorExtensions.DependencyInjection.IServiceCollection" /> so that additional calls
+    ///     The <see cref="T:Microsoft.Extensions.DependencyInjection.IServiceCollection" /> so that additional calls
     ///     can
     ///     be chained.
     /// </returns>
@@ -58,7 +59,9 @@ public static class ServiceCollectionExtensions
     {
         services.AddOptions();
 
-        var configuration = new DistributionEventHubConfiguration(services);
+        var listenerRegistry = new WolverineListenerRegistry();
+        var commandRegistry = new CommandEndpointRegistry();
+        var configuration = new DistributionEventHubConfiguration(services, listenerRegistry, commandRegistry);
 
         // Check if the instance prefix is set in the options
         var serviceProvider = services.BuildServiceProvider();
@@ -82,83 +85,46 @@ public static class ServiceCollectionExtensions
             throw DistributedOperationFailedException.NoUniqueServiceAddress();
         }
 
-        services.ConfigureOptions<ConfigureRabbitMqTransportOptions>();
-
+        services.ConfigureOptions<ConfigureBrokerTransportOptions>();
+        
         services.TryAddSingleton<ITenantResolver, DefaultTenantResolver>();
         services.TryAddSingleton<IDistributionEventHubService, DistributionEventHubService>();
         services.AddSingleton<IBroadcastServiceAddress>(_ =>
             new BroadcastServiceAddress(configuration.UniqueServiceAddress, configuration.InstancePrefix));
         services.AddTransient<IEventHubControl, EventHubControl>();
 
-        // Receive endpoints that MassTransit gave up are restarted in the process. The health check has no "ready"
-        // tag and reports Degraded: a broker outage must not make a service unready or restart it.
-        services.TryAddSingleton<EndpointRecoverySupervisor>();
-        services.AddBusObserver(sp => sp.GetRequiredService<EndpointRecoverySupervisor>());
+        // Broadcast and routed events run on Wolverine in a host of their own, commands and the recurring scheduler on a
+        // command host on RabbitMQ.Client (AB#11755). One runtime starts and stops them in one order (the hosted service
+        // of the automatic start and IEventHubControl share it).
+        services.AddSingleton(listenerRegistry);
+        services.AddSingleton(commandRegistry);
+        services.AddSingleton<CommandConsumerHost>();
+        services.TryAddSingleton<ScheduledMessagePublisher>();
+        services.AddSingleton<CommandRequestClient>();
+        services.AddSingleton<ICommandRequestClient>(sp => sp.GetRequiredService<CommandRequestClient>());
+        services.AddSingleton<WolverineMessagingHost>();
+        services.AddSingleton<IEventMessaging>(sp => sp.GetRequiredService<WolverineMessagingHost>());
+        services.AddSingleton<IEventEndpointStates>(sp => sp.GetRequiredService<WolverineMessagingHost>());
+        services.AddSingleton<EventHubRuntime>();
+
+        // The health check of the bus, under the name and with the data shape the MassTransit bus check had: Refinery
+        // Studio reads it by name (AB#11755). It is unhealthy while the broker or an endpoint is down; the "ready" tag
+        // only in the automatic start, so that a service that starts the hub on demand is not held back by it.
+        string[] busHealthTags = configuration.AutomaticallyStartBusDuringStartup
+            ? [EventHubBusHealthCheck.ReadyTag, EventHubBusHealthCheck.Tag]
+            : [EventHubBusHealthCheck.Tag];
+        services.AddHealthChecks().AddCheck<EventHubBusHealthCheck>(EventHubBusHealthCheck.Name,
+            HealthStatus.Unhealthy, busHealthTags);
+        // The two detail checks have no "ready" tag and report Degraded: a broker outage must not make a service
+        // unready or restart it.
+        services.AddHealthChecks().AddCheck<WolverineMessagingHealthCheck>(WolverineMessagingHealthCheck.Name,
+            HealthStatus.Degraded, ["eventhub"]);
         services.AddHealthChecks().AddCheck<EndpointRecoveryHealthCheck>(EndpointRecoveryHealthCheck.Name,
             HealthStatus.Degraded, ["eventhub"]);
-
-
-        services.AddMassTransit();
-        if (!configuration.AutomaticallyStartBusDuringStartup)
+        if (configuration.AutomaticallyStartBusDuringStartup)
         {
-            services.RemoveMassTransitHostedService();
+            services.AddHostedService<EventHubHostedService>();
         }
-
-        configuration.ConfigureMassTransit(x =>
-        {
-            if (!configuration.AutomaticallyStartBusDuringStartup)
-            {
-                // When the bus is started on-demand (not at startup), exclude the "ready" tag
-                // from the MassTransit health check so it does not block Kubernetes readiness probes.
-                x.ConfigureHealthCheckOptions(options =>
-                {
-                    options.Tags.Clear();
-                    options.Tags.Add("masstransit");
-                });
-            }
-
-            var prefixedSchedulerAddress = CacheCommon.ApplyInstancePrefixToUri(configuration.InstancePrefix,
-                new Uri(configuration.SchedulerEndpointAddress));
-            x.AddMessageScheduler(prefixedSchedulerAddress);
-
-            x.UsingRabbitMq((context, cfg) =>
-            {
-                try
-                {
-                    if (configuration.UsePublishMessageScheduler)
-                    {
-                        cfg.UsePublishMessageScheduler();
-                    }
-
-                    cfg.UseMessageScheduler(prefixedSchedulerAddress);
-
-                    // Bounded in-process retry for every consumer so a transient failure (e.g. the
-                    // identity CK not yet imported at cold start, or a brief MongoDB blip) is retried
-                    // instead of faulting the message on the first error. OctoMesh consumers are
-                    // idempotent by design, so re-processing is safe. Longer outages are covered by the
-                    // durable tenant-lifecycle reconciler rather than by holding the message here
-                    // (AB#4348 Phase 5).
-                    cfg.UseMessageRetry(r =>
-                        r.Intervals(
-                            TimeSpan.FromSeconds(1),
-                            TimeSpan.FromSeconds(5),
-                            TimeSpan.FromSeconds(15)));
-
-                    cfg.MessageTopology.SetEntityNameFormatter(
-                        new PrefixEntityNameFormatter(cfg.MessageTopology.EntityNameFormatter,
-                            CacheCommon.GetInstancePrefix(configuration.InstancePrefix)));
-
-                    cfg.ConfigureEndpoints(context,
-                        new DefaultEndpointNameFormatter(CacheCommon.GetInstancePrefix(configuration.InstancePrefix),
-                            false));
-                }
-                catch (Exception e)
-                {
-                    Console.WriteLine(e);
-                    throw;
-                }
-            });
-        });
 
         return new DistributedEventHubBuilder(services);
     }

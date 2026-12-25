@@ -1,5 +1,3 @@
-using MassTransit;
-using MassTransit.Scheduling;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
@@ -42,7 +40,7 @@ internal static class HangfireSchedulerTopology
 
 /// <summary>
 ///     Removes this instance's scheduler message exchanges from the legacy, un-prefixed <c>hangfire</c>
-///     exchange before the bus starts (AB#5867).
+///     exchange before the scheduler starts (AB#5867).
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -60,48 +58,11 @@ internal static class HangfireSchedulerTopology
 ///     </para>
 /// </remarks>
 internal sealed class LegacyHangfireSchedulerBindingRemover(
-    IOptions<RabbitMqTransportOptions> transportOptions,
+    IOptions<BrokerTransportOptions> transportOptions,
     Func<string> instancePrefix,
-    ILogger<LegacyHangfireSchedulerBindingRemover> logger) : IBusObserver
+    ILogger<LegacyHangfireSchedulerBindingRemover> logger)
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
-
-    public void PostCreate(IBus bus)
-    {
-    }
-
-    public void CreateFaulted(Exception exception)
-    {
-    }
-
-    public async Task PreStart(IBus bus)
-    {
-        var sourceExchanges = SchedulingSourceExchanges(bus);
-        await RemoveLegacyBindingsAsync(sourceExchanges).ConfigureAwait(false);
-    }
-
-    public Task PostStart(IBus bus, Task<BusReady> busReady) => Task.CompletedTask;
-
-    public Task StartFaulted(IBus bus, Exception exception) => Task.CompletedTask;
-
-    public Task PreStop(IBus bus) => Task.CompletedTask;
-
-    public Task PostStop(IBus bus) => Task.CompletedTask;
-
-    public Task StopFaulted(IBus bus, Exception exception) => Task.CompletedTask;
-
-    internal static IReadOnlyList<string> SchedulingSourceExchanges(IBus bus) =>
-    [
-        Name<ScheduleMessage>(bus),
-        Name<ScheduleRecurringMessage>(bus),
-        Name<CancelScheduledMessage>(bus),
-        Name<CancelScheduledRecurringMessage>(bus),
-        Name<PauseScheduledRecurringMessage>(bus),
-        Name<ResumeScheduledRecurringMessage>(bus)
-    ];
-
-    private static string Name<T>(IBus bus) where T : class =>
-        bus.Topology.Message<T>().EntityNameFormatter.FormatEntityName();
 
     /// <summary>
     ///     Unbinds each of <paramref name="sourceExchanges" /> from the legacy <c>hangfire</c> exchange.

@@ -6,7 +6,7 @@ applies_to: src/**/Services/Legacy*.cs, src/**/EventHubControl.cs, src/**/Broker
 ### Command consumers: exclusive (classic) versus shared
 
 `AddCommandConsumer(name)` and `RegisterCommandConsumer(name, handler)` (without options) declare a non-durable
-auto-delete queue, which MassTransit forces to **exclusive**: one process at a time consumes the command, further
+auto-delete queue, which is **exclusive** (the classic topology of MassTransit): one process at a time consumes the command, further
 replicas wait. This is **deprecated** (a warning is logged once per command name and process, for `AddCommandConsumer(name)` as one combined line at bus start; no `[Obsolete]`, because every consumer
 repository builds with warnings as errors). The shared topology consumes the same command with any number of replicas.
 
@@ -45,8 +45,8 @@ name, publisher confirms, `LegacyClassicProbe`): no queue → `basic.return`, wh
 probe is routed, the bridge steps aside. Every other state (first pass, `LegacyConsumerPresent`, `Faulted`) keeps the passive
 declare, so a live classic consumer during a migration rollout never receives probes; while the shared queue is missing the
 classic queue is not probed at all. A routed probe reaches a classic consumer only in the rollback case, once per detection:
-transient, `expiration: 0`, a MassTransit envelope of an unhandled type (`urn:message:…:LegacyCommandBridgeProbe`), so a
-classic MassTransit endpoint skips it instead of faulting. A broker user without write on `amq.default` (the restricted
+transient, `expiration: 0`, a MassTransit-format envelope of an unhandled type (`urn:message:…:LegacyCommandBridgeProbe`), so a
+classic endpoint (also one of MassTransit 8.5.x) skips it instead of faulting. A broker user without write on `amq.default` (the restricted
 adapter user) gets 403 once; the bridge then falls back to the passive declare with the back-off for its lifetime
 (WARN log). Net effect: at most one `not_found` error pair per bridge start, none afterwards, whatever the replica count; the
 back-off, the consumer-count trigger and the reaction bound are unchanged. Rejected: the management HTTP API (extra
@@ -62,8 +62,8 @@ testcontainer), `Bound_ClassicConsumerAppears_PublishProbeSeesIt_…`, `SharedQu
 `FakeTimeProvider` tick by tick (`CompletedPasses` is the sync point), because the wall-clock version failed under the full
 parallel suite from host scheduling delays, not from the bridge (`docs/TEST-CONCEPT.md`, "Timing assertions under parallel load").
 **Broker credentials:** the bridge and the Hangfire legacy binding cleanup build their RabbitMQ connection with
-`Configuration/BrokerConnectionFactory`, which applies `BrokerUser`/`BrokerPassword` like MassTransit 8.5.x, checked with 8.5.10 (null or
-whitespace → not applied, RabbitMQ client default `guest`). Never assign `RabbitMqTransportOptions.User`/`Pass` to a
+`Configuration/BrokerConnectionFactory`, which applies `BrokerUser`/`BrokerPassword` like MassTransit 8.5.x did (null or
+whitespace → not applied, RabbitMQ client default `guest`). Never assign `BrokerTransportOptions.User`/`Pass` to a
 `ConnectionFactory` directly: with no broker user configured that throws `Value cannot be null (Parameter 'userName')` while
 the bus connects. Tests: `BrokerConnectionFactoryTests`, `NoBrokerUserConfigured_ConnectsWithTheMassTransitDefaults_AndBinds`.
 Every migrated command has its own bridge. For DI registrations one `LegacyCommandBridgeObserver` per configuration owns

@@ -1,5 +1,3 @@
-using MassTransit;
-
 namespace Meshmakers.Octo.Common.DistributionEventHub.Sagas;
 
 /// <summary>
@@ -7,13 +5,6 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Sagas;
 /// </summary>
 public interface ITenantResolver
 {
-    /// <summary>
-    ///     Gets the database name for a given tenant id
-    /// </summary>
-    /// <param name="consumeContext">The consume context tenant is resolved</param>
-    /// <returns>Database name</returns>
-    Task<string> GetRepositoryNameAsync(ConsumeContext consumeContext);
-
     /// <summary>
     ///     Gets the database name for a given tenant id
     /// </summary>

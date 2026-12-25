@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
@@ -65,7 +64,7 @@ public class LegacyCommandMigrationUnitTests
     }
 
     [Fact]
-    public void AddCommandConsumer_WithOptions_RegistersAnEndpointDefinitionForTheSharedQueue()
+    public void AddCommandConsumer_WithOptions_RegistersTheSharedEndpoint()
     {
         var services = NewServices();
 
@@ -76,12 +75,13 @@ public class LegacyCommandMigrationUnitTests
                 new CommandConsumerOptions { MigratesLegacyCommand = true });
         });
 
-        services.Should().Contain(d =>
-            d.ServiceType == typeof(IConsumerDefinition<DistributedConsumer<NoopConsumer, string>>));
+        var spec = SpecsOf(services).Should().ContainSingle().Subject;
+        spec.Durable.Should().BeTrue();
+        spec.Exclusive.Should().BeFalse();
     }
 
     [Fact]
-    public void AddCommandConsumer_WithoutOptions_RegistersNoSharedEndpointDefinition()
+    public void AddCommandConsumer_WithoutOptions_RegistersTheClassicExclusiveEndpoint()
     {
         var services = NewServices();
 
@@ -91,15 +91,15 @@ public class LegacyCommandMigrationUnitTests
             config.AddCommandConsumer<NoopConsumer, string>("cmd");
         });
 
-        services.Should().NotContain(d =>
-            d.ServiceType == typeof(IConsumerDefinition<DistributedConsumer<NoopConsumer, string>>));
+        var spec = SpecsOf(services).Should().ContainSingle().Subject;
+        spec.Durable.Should().BeFalse();
+        spec.Exclusive.Should().BeTrue();
     }
 
     [Fact]
-    public void AddCommandConsumer_SeveralMigratedCommands_OneObserverStartsOneBridgePerCommand()
+    public void AddCommandConsumer_SeveralMigratedCommands_OneHookStartsOneBridgePerCommand()
     {
-        // AB#8368: AddBusObserver keeps one registration per observer type; the bridges of all migrated commands
-        // must therefore live in one observer, otherwise only the first command serves classic senders.
+        // AB#8368: the bridges of all migrated commands live in one hook, so that every command serves classic senders.
         var services = NewServices();
 
         services.AddDistributionEventHub(config =>
@@ -113,10 +113,10 @@ public class LegacyCommandMigrationUnitTests
                 new CommandConsumerOptions { MigratesLegacyCommand = true });
         });
 
-        var observer = services.Should().ContainSingle(d => d.IsFeatureBusObserver()).Subject;
+        var observer = services.Should().ContainSingle(d => d.IsLifecycleHook()).Subject;
         using var provider = services.BuildServiceProvider();
         var bridgeObserver = observer.ImplementationFactory!(provider).Should()
-            .BeOfType<LegacyCommandBridgeObserver>().Subject;
+            .BeOfType<LegacyCommandBridgeHook>().Subject;
         bridgeObserver.BridgeCount.Should().Be(3, "every migrated command needs its own legacy bridge");
     }
 
@@ -135,9 +135,9 @@ public class LegacyCommandMigrationUnitTests
                 CommandConsumerOptions.ExclusiveByDesign("needs one consumer at a time"));
         });
 
-        var observer = services.Should().ContainSingle(d => d.IsFeatureBusObserver()).Subject;
+        var observer = services.Should().ContainSingle(d => d.IsLifecycleHook()).Subject;
         using var provider = services.BuildServiceProvider();
-        observer.ImplementationFactory!(provider).Should().BeOfType<LegacyCommandBridgeObserver>()
+        observer.ImplementationFactory!(provider).Should().BeOfType<LegacyCommandBridgeHook>()
             .Which.BridgeCount.Should().Be(1, "only MigratesLegacyCommand gets a bridge");
     }
 
@@ -157,6 +157,9 @@ public class LegacyCommandMigrationUnitTests
         logger.Messages[1].Should().Contain("p-b").And.Contain("p-c").And.NotContain("p-a");
         logger.Levels.Should().OnlyContain(l => l == LogLevel.Warning);
     }
+
+    private static IReadOnlyList<Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandEndpointSpec> SpecsOf(
+        IServiceCollection services) => EventHubDescriptors.SpecsOf(services);
 
     private static ServiceCollection NewServices()
     {

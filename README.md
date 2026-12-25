@@ -1,10 +1,10 @@
 # DistributionEventHub
 
-A distributed event system for OctoMesh services built on MassTransit and RabbitMQ, providing four core messaging patterns with MongoDB-based file caching.
+A distributed event system for OctoMesh services built on Wolverine, RabbitMQ.Client and RabbitMQ, providing four core messaging patterns with MongoDB-based file caching.
 
 ## Architecture Overview
 
-The DistributionEventHub is built on **MassTransit** with **RabbitMQ** as the transport layer and implements a service-wide event system with four main functions.
+The DistributionEventHub is built on **Wolverine** and **RabbitMQ.Client** with **RabbitMQ** as the transport layer (MassTransit wire format, see `docs/DEVELOPER.md`) and implements a service-wide event system with four main functions.
 
 ## Core Features
 
@@ -103,7 +103,7 @@ var cachedFile = await cacheService.GetCacheStreamByIdAsync(tenantId, cacheKey);
 
 ### Consumer Integration
 - `DistributedConsumer<TConsumer, TMessage>`: Wrapper for business logic
-- `IDistributedContext`: Access to MassTransit context
+- `IDistributedContext`: Access to the message context of the delivery
 - Scoped DI integration for all consumers
 
 ### Configuration
@@ -216,11 +216,11 @@ public class MyService
 
 ## Dependencies
 
-- **MassTransit**: Message transport abstraction
+- **Wolverine**: Message transport abstraction of the event host (commands run on RabbitMQ.Client)
 - **RabbitMQ**: Message broker
 - **MongoDB**: File caching storage
 - **Hangfire** (optional): Message scheduling
 
 ## Architecture Benefits
 
-The implementation abstracts complex MassTransit configuration and provides type-safe APIs for all event patterns. It cleanly separates fire-and-forget events from request/response patterns while offering a content-type-aware caching system with automatic cleanup mechanisms.
+The implementation abstracts complex broker configuration and provides type-safe APIs for all event patterns. It cleanly separates fire-and-forget events from request/response patterns while offering a content-type-aware caching system with automatic cleanup mechanisms.

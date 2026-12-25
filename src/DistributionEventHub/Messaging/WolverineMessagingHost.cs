@@ -1,0 +1,1177 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using RabbitMQ.Client;
+using Wolverine;
+using Wolverine.Configuration;
+using Wolverine.RabbitMQ;
+using Wolverine.RabbitMQ.Internal;
+using Wolverine.Runtime;
+using Wolverine.Runtime.Handlers;
+
+namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+
+/// <summary>
+///     Runs the broadcast and routed events on Wolverine. Wolverine lives in a host of its own, started and stopped
+///     with the event hub, so the service host keeps its registrations and the bus can still be started on demand.
+///     The topology is declared by this class with the RabbitMQ client (Wolverine auto-provisions nothing), the
+///     receive endpoints are added and removed at runtime, and the messages keep the MassTransit envelope so that
+///     instances of earlier versions on the same broker still understand them.
+/// </summary>
+internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointStates, IAsyncDisposable, IDisposable
+{
+    /// <summary>Pause between two rounds of the supervisor while all is well, and the first one after a failure.</summary>
+    internal static readonly TimeSpan InitialPause = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    ///     The longest pause while the broker is not reachable. The supervisor is the only one that brings the queues back
+    ///     (a restarted broker lost its non-durable ones), so the pause is also the delay between the broker's return and the
+    ///     events flowing again; a probe of an unreachable broker costs one refused connection. MassTransit 8.5.12 was back
+    ///     after about 15 s.
+    /// </summary>
+    internal static readonly TimeSpan MaximumPause = TimeSpan.FromSeconds(10);
+
+    /// <summary>The pause after a refused login: every probe is a failed login, so they are far apart.</summary>
+    internal static readonly TimeSpan LoginRefusedPause = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    ///     How often and how long apart a send is tried again while the broker or the connection is away. MassTransit 8.5.12
+    ///     did the same in our configuration (nothing overrides it): <c>RabbitMqSendTransportContext.Send</c> runs the send
+    ///     through <c>HostConfigurationRetryExtensions.Retry</c> with the host's send retry policy
+    ///     <c>Exponential(1000, 3 s, 30 s, 3 s)</c> (<c>RabbitMqHostConfiguration</c> constructor) and the caller's
+    ///     cancellation token; the event hub passes none unless the caller does. So a send waits for the broker for up to
+    ///     1000 attempts (hours), and ends earlier only by the caller's token or an authentication failure.
+    /// </summary>
+    internal const int SendRetryAttempts = 1000;
+
+    internal static readonly TimeSpan SendRetryMaximumPause = TimeSpan.FromSeconds(30);
+
+    private readonly IOptions<BrokerTransportOptions> _transportOptions;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly ILogger _logger;
+    private readonly WolverineListenerRegistry _registry;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _lock = new();
+    private readonly List<ListenerRegistration> _registrations = [];
+    private readonly ConcurrentDictionary<string, byte> _exchangesSeen = new();
+    private readonly ConcurrentDictionary<Uri, byte> _preparedSenders = new();
+
+    private IHost? _host;
+    private IWolverineRuntime? _runtime;
+    private RabbitMqTransport? _transport;
+    private CancellationTokenSource? _running;
+
+    /// <summary>
+    ///     Cancelled by <see cref="StopAsync" /> before it waits for the gate: ends a start of the Wolverine host that is
+    ///     still waiting for a broker that cannot be reached (Wolverine retries the broker 20 times, 5 s apart, and
+    ///     ignores the token of its start), so that the stop does not wait behind it. Replaced by a new one after use.
+    /// </summary>
+    private CancellationTokenSource _stopSignal = new();
+    private Task _loop = Task.CompletedTask;
+    private volatile string? _brokerProblem;
+
+    public WolverineMessagingHost(IOptions<BrokerTransportOptions> transportOptions, ILoggerFactory loggerFactory,
+        WolverineListenerRegistry registry, IServiceProvider services)
+    {
+        _transportOptions = transportOptions;
+        _loggerFactory = loggerFactory;
+        _registry = registry;
+        _registry.Services = services;
+        _logger = loggerFactory.CreateLogger<WolverineMessagingHost>();
+    }
+
+    public bool IsStarted => _running != null;
+
+    /// <summary>The broker problem (unreachable, login refused) that stops the endpoints, or null.</summary>
+    public string? BrokerProblem => _brokerProblem;
+
+    /// <summary>The receive endpoints registered now and whether each of them receives (for the health check).</summary>
+    public IReadOnlyList<(string Name, bool Running)> GetEndpointStates()
+    {
+        lock (_lock)
+        {
+            return _registrations.Where(r => !r.Disposed)
+                .Select(r => (r.Spec.QueueName, r.State == ListenerState.Running)).ToList();
+        }
+    }
+
+    /// <summary>Why the events do not flow right now, or null when the broker is reachable and every endpoint receives.</summary>
+    public string? Problem
+    {
+        get
+        {
+            string[] down;
+            lock (_lock)
+            {
+                down = _registrations.Where(r => r.State != ListenerState.Running && !r.Disposed)
+                    .Select(r => r.Spec.QueueName).Order(StringComparer.Ordinal).ToArray();
+            }
+
+            var endpoints = down.Length == 0 || _running == null
+                ? null
+                : "Receive endpoints not running: " + string.Join(", ", down);
+            return _brokerProblem is { } broker ? endpoints == null ? broker : broker + ". " + endpoints : endpoints;
+        }
+    }
+
+    /// <summary>Starts Wolverine (to send) without starting the receive endpoints.</summary>
+    private async Task EnsureHostAsync(CancellationToken cancellationToken)
+    {
+        if (_host != null)
+        {
+            return;
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+            Volatile.Read(ref _stopSignal).Token);
+        cancellationToken = linked.Token;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_host != null)
+            {
+                return;
+            }
+
+            var factory = BrokerConnectionFactory.Create(_transportOptions.Value, "octo-eventhub-events");
+            var host = new HostBuilder()
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton(_loggerFactory);
+                    services.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
+                })
+                .UseWolverine(opts =>
+                {
+                    opts.Discovery.DisableConventionalDiscovery();
+                    opts.ServiceName = "octo-eventhub";
+                    // The default retry of a send is asynchronous and ends in "Discarding message": the caller would never
+                    // hear that the message was lost. The synchronous one throws, and SendToExchangeAsync retries it.
+                    opts.Durability.UseSyncRetryBlock = true;
+                    // Every handler is a pre-built MessageHandler: there is no code to generate, so Roslyn is not needed.
+                    opts.CodeGeneration.TypeLoadMode = JasperFx.CodeGeneration.TypeLoadMode.Static;
+                    opts.UseRabbitMq(f =>
+                    {
+                        f.HostName = factory.HostName;
+                        f.Port = factory.Port;
+                        f.VirtualHost = factory.VirtualHost;
+                        f.UserName = factory.UserName;
+                        f.Password = factory.Password;
+                        f.Ssl = factory.Ssl;
+                        f.ClientProvidedName = factory.ClientProvidedName;
+                    }).DisableSystemRequestReplyQueueDeclaration().DisableDeadLetterQueueing()
+                        // A send returns when the broker took the message (as MassTransit's publish confirms did):
+                        // without it a message published on a channel that just died is lost without an error.
+                        .ConfigureChannelCreation(o =>
+                        {
+                            o.PublisherConfirmationsEnabled = true;
+                            o.PublisherConfirmationTrackingEnabled = true;
+                        });
+                })
+                .Build();
+
+            // Wolverine's own start tries the broker 20 times, 5 s apart, and does not look at the token: the wait for it is
+            // bounded here. A start that is cancelled is abandoned (and logged), its host ends in the background.
+            var start = host.StartAsync(CancellationToken.None);
+            try
+            {
+                await start.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogWarning(
+                    "The start of the event host was cancelled while it waited for the broker at {Host}:{Port}; abandoning " +
+                    "Wolverine's start of its broker connections (it ends in the background)",
+                    factory.HostName, factory.Port);
+                _ = AbandonStartAsync(host, start);
+                throw;
+            }
+            catch
+            {
+                host.Dispose();
+                throw;
+            }
+
+            _runtime = host.Services.GetRequiredService<IWolverineRuntime>();
+            _transport = _runtime.Options.Transports.GetOrCreate<RabbitMqTransport>();
+            _host = host;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Ends a host whose start was abandoned: it is stopped, then disposed, without anyone waiting for it.</summary>
+    private async Task AbandonStartAsync(IHost host, Task start)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await host.StopAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Stopping the abandoned event host failed");
+        }
+
+        try
+        {
+            await start.ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // Nobody waits for it any more; it ends with the retries of its broker start or with its stop.
+            _logger.LogDebug(e, "The abandoned start of the event host ended");
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
+    /// <summary>Starts Wolverine and every receive endpoint, and supervises them until <see cref="StopAsync" />.</summary>
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await EnsureHostAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (IsBrokerFailure(e))
+        {
+            // Like the bus, which starts without the endpoints a refused login faulted: the supervisor starts the host
+            // and the endpoints as soon as the broker accepts the login again.
+            ReportBrokerFailure(e);
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_running != null)
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                foreach (var spec in _registry.Specs.Where(s => _registrations.All(r => r.Spec != s)))
+                {
+                    _registrations.Add(new ListenerRegistration(spec));
+                }
+            }
+
+            _running = new CancellationTokenSource();
+            var token = _running.Token;
+            _loop = Task.Run(() => SuperviseAsync(token), CancellationToken.None);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        await StartPendingAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        IHost? host;
+        // A start that waits for an unreachable broker holds the gate: it ends first (see _stopSignal).
+        await Interlocked.Exchange(ref _stopSignal, new CancellationTokenSource()).CancelAsync().ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            host = _host;
+            if (host == null)
+            {
+                return;
+            }
+
+            _running?.Cancel();
+            _running = null;
+            try
+            {
+                await _loop.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // the loop ends with its token
+            }
+
+            _host = null;
+            _runtime = null;
+            _transport = null;
+            lock (_lock)
+            {
+                foreach (var registration in _registrations.Where(r => !r.Disposed))
+                {
+                    registration.State = ListenerState.Pending;
+                }
+
+                // Dynamic registrations are not restored by the next start; the callers register them again.
+                _registrations.RemoveAll(r => r.IsDynamic);
+            }
+
+            _exchangesSeen.Clear();
+            _preparedSenders.Clear();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        try
+        {
+            await host.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
+    /// <summary>Adds a receive endpoint at runtime. It starts at once when the host runs, else with the host.</summary>
+    public ListenerRegistration Register(ListenerSpec spec)
+    {
+        var registration = new ListenerRegistration(spec) { IsDynamic = true };
+        lock (_lock)
+        {
+            _registrations.Add(registration);
+        }
+
+        if (_running != null)
+        {
+            _ = Task.Run(() => TryStartAsync(registration, CancellationToken.None));
+        }
+
+        return registration;
+    }
+
+    public async Task RemoveAsync(ListenerRegistration registration, CancellationToken cancellationToken)
+    {
+        registration.Disposed = true;
+        lock (_lock)
+        {
+            _registrations.Remove(registration);
+        }
+
+        try
+        {
+            await StopListenerAsync(registration, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // The broker may be away; the registration is gone and is not started again.
+            _logger.LogDebug(e, "Stopping the receive endpoint {Queue} failed", registration.Spec.QueueName);
+        }
+    }
+
+    public async Task WaitUntilReadyAsync(ListenerRegistration registration, CancellationToken cancellationToken)
+    {
+        await registration.Ready.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Sends a message to an exchange (for a topic exchange with a routing key). It returns when the broker took it. While
+    ///     the broker is away or the connection recovers it tries again up to <see cref="SendRetryAttempts" /> times with a
+    ///     growing pause (at most <see cref="SendRetryMaximumPause" />), as the publish of earlier versions did; the caller's
+    ///     cancellation token ends it, a refused login is thrown at once.
+    /// </summary>
+    public async Task SendToExchangeAsync(string exchangeName, string exchangeType, string? routingKey,
+        object message, CancellationToken cancellationToken)
+    {
+        var attempt = 0;
+        var pause = TimeSpan.FromMilliseconds(500);
+        while (true)
+        {
+            try
+            {
+                await SendToExchangeOnceAsync(exchangeName, exchangeType, routingKey, message, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (Exception e) when (e is not (OperationCanceledException or ArgumentException or NotSupportedException
+                                          or RabbitMQ.Client.Exceptions.AuthenticationFailureException)
+                                      && ++attempt < SendRetryAttempts
+                                      && !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogDebug(e, "Sending to {Exchange} failed; trying again in {Pause}", exchangeName, pause);
+                await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
+                pause = TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, SendRetryMaximumPause.Ticks));
+            }
+        }
+    }
+
+    private async Task SendToExchangeOnceAsync(string exchangeName, string exchangeType, string? routingKey,
+        object message, CancellationToken cancellationToken)
+    {
+        await EnsureHostAsync(cancellationToken).ConfigureAwait(false);
+        var (runtime, transport) = Running();
+        await EnsureExchangeAsync(exchangeName, exchangeType, cancellationToken).ConfigureAwait(false);
+
+        RabbitMqEndpoint endpoint = string.IsNullOrEmpty(routingKey)
+            ? transport.Exchanges[exchangeName]
+            // The bus resolves a topic address from the transport's own topic cache, not from the exchange's: prepare that one.
+            : transport.Topics[RabbitMqEndpointUri.Topic(exchangeName, routingKey)];
+        PrepareSender(endpoint, runtime);
+        var bus = _host!.Services.GetRequiredService<IMessageBus>();
+        await bus.EndpointFor(endpoint.Uri).SendAsync(message).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Sends a message to a queue by its name, as MassTransit's <c>queue:</c> address did: the queue, its
+    ///     same-named exchange and their binding are declared first, so a message sent before any consumer exists waits.
+    /// </summary>
+    public async Task SendToQueueAsync(string queueName, object message, CancellationToken cancellationToken)
+    {
+        await EnsureQueueAsync(queueName, cancellationToken).ConfigureAwait(false);
+        await SendToExchangeAsync(queueName, "fanout", null, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureQueueAsync(string queueName, CancellationToken cancellationToken)
+    {
+        var key = "queue:" + queueName;
+        if (_exchangesSeen.ContainsKey(key))
+        {
+            return;
+        }
+
+        await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueDeclareAsync(queueName, true, false, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.ExchangeDeclareAsync(queueName, "fanout", true, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueBindAsync(queueName, queueName, string.Empty, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        _exchangesSeen[key] = 0;
+    }
+
+    private IConnection? _probeConnection;
+    private readonly SemaphoreSlim _probeGate = new(1, 1);
+
+    /// <summary>
+    ///     The supervisor's round probe: reuses one connection of its own for every round instead of a login per round. An
+    ///     open connection is checked with a channel (a round trip); a closed or broken one is dropped and opened again,
+    ///     which is the login probe. Throws the failure of the login or the connection.
+    /// </summary>
+    private async Task ProbeBrokerAsync(CancellationToken cancellationToken)
+    {
+        await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_probeConnection is { IsOpen: true })
+            {
+                try
+                {
+                    await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    _logger.LogDebug(e, "The probe connection no longer answers; opening it again");
+                }
+            }
+
+            await DropProbeConnectionAsync().ConfigureAwait(false);
+            _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+
+    /// <summary>Call with the probe gate held.</summary>
+    private async Task DropProbeConnectionAsync()
+    {
+        var old = _probeConnection;
+        _probeConnection = null;
+        if (old != null)
+        {
+            try
+            {
+                await old.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                _logger.LogDebug(e, "Closing the probe connection failed");
+            }
+        }
+    }
+
+    /// <summary>The number of ready messages in a queue, or null when it cannot be read (a passive declare).</summary>
+    public async Task<uint?> GetPendingMessageCountAsync(string queueName, CancellationToken cancellationToken)
+    {
+        await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_probeConnection is not { IsOpen: true })
+            {
+                _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            var declareOk = await channel.QueueDeclarePassiveAsync(queueName, cancellationToken).ConfigureAwait(false);
+            return declareOk.MessageCount;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _logger.LogDebug(e, "Could not read the message count of {Queue}", queueName);
+            return null;
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+
+    private (IWolverineRuntime, RabbitMqTransport) Running()
+    {
+        var runtime = _runtime;
+        var transport = _transport;
+        if (runtime == null || transport == null)
+        {
+            throw new InvalidOperationException("The event hub is not started: start it with IEventHubControl.StartAsync.");
+        }
+
+        return (runtime, transport);
+    }
+
+    private void PrepareSender(RabbitMqEndpoint endpoint, IWolverineRuntime runtime)
+    {
+        // A RabbitMQ endpoint is inline from the start, so the mode says nothing about whether it was prepared.
+        lock (_preparedSenders)
+        {
+            if (_preparedSenders.ContainsKey(endpoint.Uri))
+            {
+                return;
+            }
+
+            endpoint.IsExternallyOwned = true;
+            endpoint.UseMassTransitInterop(i => i.UseSystemTextJsonForSerialization());
+            // The interop sets the endpoint's serializer when the mapper is built. A sender endpoint created at runtime
+            // builds it only with its sending agent, after the first envelope took the default JSON serializer; build it
+            // now and keep it, so the first message already carries the MassTransit envelope.
+            endpoint.EnvelopeMapper = endpoint.BuildMapper(runtime);
+            _preparedSenders[endpoint.Uri] = 0;
+        }
+    }
+
+    private async Task EnsureExchangeAsync(string exchangeName, string exchangeType, CancellationToken cancellationToken)
+    {
+        if (_exchangesSeen.ContainsKey(exchangeName))
+        {
+            return;
+        }
+
+        await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.ExchangeDeclareAsync(exchangeName, exchangeType, durable: true, autoDelete: false,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        _exchangesSeen[exchangeName] = 0;
+    }
+
+    private int _refusedLogins;
+
+    /// <summary>
+    ///     How many logins this host's own connections (supervisor probe, topology, send) were refused so far. Wolverine's
+    ///     own connections are not counted, so a test can tell the logins of this supervisor from all others.
+    /// </summary>
+    internal int RefusedLogins => Volatile.Read(ref _refusedLogins);
+
+    private async Task<IConnection> CreateConnectionAsync(CancellationToken cancellationToken)
+    {
+        var factory = BrokerConnectionFactory.Create(_transportOptions.Value, "octo-eventhub-topology");
+        try
+        {
+            return await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (IsLoginRefused(e))
+        {
+            Interlocked.Increment(ref _refusedLogins);
+            throw;
+        }
+    }
+
+    private async Task StartPendingAsync(CancellationToken cancellationToken)
+    {
+        ListenerRegistration[] pending;
+        lock (_lock)
+        {
+            pending = _registrations.Where(r => r.State != ListenerState.Running && !r.Disposed).ToArray();
+        }
+
+        foreach (var registration in pending)
+        {
+            await TryStartAsync(registration, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task TryStartAsync(ListenerRegistration registration, CancellationToken cancellationToken)
+    {
+        await registration.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (registration.Disposed || registration.State == ListenerState.Running || _runtime == null)
+            {
+                return;
+            }
+
+            await DeclareTopologyAsync(registration.Spec, cancellationToken).ConfigureAwait(false);
+            var endpoint = BuildEndpoint(registration);
+            if (registration.Spec.Exclusive)
+            {
+                // Wolverine declares an exclusive queue and its bindings on the connection it consumes on (RabbitMQ binds
+                // an exclusive queue only on the connection that declared it); SetupAsync is its public way to do so.
+                await endpoint.SetupAsync(_loggerFactory.CreateLogger<WolverineMessagingHost>()).ConfigureAwait(false);
+            }
+
+            await _runtime.Endpoints.StartListenerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            registration.Endpoint = endpoint;
+            if (registration.State == ListenerState.Faulted)
+            {
+                _logger.LogInformation("Receive endpoint recovered: {Queue}", registration.Spec.QueueName);
+            }
+
+            registration.State = ListenerState.Running;
+            registration.Ready.TrySetResult();
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (registration.State != ListenerState.Faulted)
+            {
+                _logger.LogError(e, "Receive endpoint faulted: {Queue}", registration.Spec.QueueName);
+            }
+
+            registration.State = ListenerState.Faulted;
+        }
+        finally
+        {
+            registration.Gate.Release();
+        }
+    }
+
+    private RabbitMqQueue BuildEndpoint(ListenerRegistration registration)
+    {
+        var (runtime, transport) = Running();
+        var spec = registration.Spec;
+        var queue = transport.Queues[spec.QueueName];
+        queue.IsDurable = spec.Durable;
+        queue.AutoDelete = spec.AutoDelete;
+        queue.IsExclusive = spec.Exclusive;
+        // An exclusive queue is declared by Wolverine (SetupAsync), every other queue by DeclareTopologyAsync.
+        queue.IsExternallyOwned = !spec.Exclusive;
+        queue.IsListener = true;
+        if (spec.Exclusive)
+        {
+            if (spec.ExpiresAfter is { } expires)
+            {
+                queue.Arguments["x-expires"] = (long)expires.TotalMilliseconds;
+            }
+
+            if (spec.DeclareQueueExchange)
+            {
+                // Declared (and bound to the exchanges of the message) by DeclareTopologyAsync.
+                transport.Exchanges[spec.QueueName].IsExternallyOwned = true;
+                queue.BindExchange(spec.QueueName, string.Empty);
+            }
+            else
+            {
+                foreach (var binding in spec.Bindings)
+                {
+                    transport.Exchanges[binding.ExchangeName].IsExternallyOwned = true;
+                    queue.BindExchange(binding.ExchangeName, binding.RoutingKey);
+                }
+            }
+        }
+
+        if (spec.AdditionalHandlers.Count == 0)
+        {
+            queue.UseMassTransitInterop(i => i.UseSystemTextJsonForSerialization());
+        }
+        else
+        {
+            // Several message types on one queue: the mapper names the type of each message from the envelope.
+            var typeReader = new MassTransitMessageTypeReader(spec.AllHandlers.Select(h => h.MessageType));
+            var mapper = new RabbitMqEnvelopeMapper(queue, runtime);
+            mapper.InteropWithMassTransit(i => i.UseSystemTextJsonForSerialization());
+            mapper.MapIncomingProperty(x => x.MessageType!, (envelope, _) =>
+            {
+                if (envelope.Data is { } data && typeReader.Read(data) is { } name)
+                {
+                    envelope.MessageType = name;
+                }
+            });
+            queue.EnvelopeMapper = mapper;
+        }
+
+        if (spec.PrefetchCount is { } prefetch)
+        {
+            queue.PreFetchCount = (ushort)prefetch;
+        }
+
+        if (spec.ConcurrentMessageLimit is { } limit)
+        {
+            queue.MaxDegreeOfParallelism = limit;
+        }
+
+        foreach (var messageHandler in spec.AllHandlers)
+        {
+            var handler = (IMessageHandler)Activator.CreateInstance(
+                typeof(EventListenerHandler<>).MakeGenericType(messageHandler.MessageType),
+                spec.QueueName, messageHandler.Handler,
+                (Func<object, Exception, Task>)((message, _) => MoveToErrorQueueAsync(spec, message)),
+                _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null)!;
+            queue.RegisterStickyMessageHandler(messageHandler.MessageType, handler);
+        }
+
+        // Wolverine gives every message of a queue with a message type that type (an envelope rule); a queue with several
+        // message types names each from its envelope instead (see the mapper above).
+        queue.MessageType = spec.AdditionalHandlers.Count == 0 ? spec.MessageType : null;
+        _ = runtime;
+        return queue;
+    }
+
+    /// <summary>The error queue exists after the first fault, as MassTransit declares it when it moves a message there.</summary>
+    private async Task EnsureErrorQueueAsync(string errorQueue, CancellationToken cancellationToken)
+    {
+        var key = "error:" + errorQueue;
+        if (_exchangesSeen.ContainsKey(key))
+        {
+            return;
+        }
+
+        await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.ExchangeDeclareAsync(errorQueue, "fanout", true, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueDeclareAsync(errorQueue, true, false, false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        await channel.QueueBindAsync(errorQueue, errorQueue, string.Empty, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        _exchangesSeen[key] = 0;
+    }
+
+    private async Task MoveToErrorQueueAsync(ListenerSpec spec, object message)
+    {
+        await EnsureErrorQueueAsync(MessageNaming.GetErrorQueueName(spec.QueueName), CancellationToken.None)
+            .ConfigureAwait(false);
+        await SendToExchangeAsync(MessageNaming.GetErrorQueueName(spec.QueueName), "fanout", null, message,
+            CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task StopListenerAsync(ListenerRegistration registration, CancellationToken cancellationToken)
+    {
+        await registration.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var runtime = _runtime;
+            if (runtime != null && registration.Endpoint is { } endpoint && registration.State != ListenerState.Pending)
+            {
+                await runtime.Endpoints.StopListenerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            }
+
+            registration.State = ListenerState.Pending;
+        }
+        finally
+        {
+            registration.Gate.Release();
+        }
+    }
+
+    /// <summary>Declares the queue, its exchanges and bindings (an exclusive queue on the connection Wolverine consumes on).</summary>
+    private async Task DeclareTopologyAsync(ListenerSpec spec, CancellationToken cancellationToken)
+    {
+        await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        // MassTransit declares the exchange of a queue with the durability of the queue, and deletes it with the queue
+        // when the queue is not durable (temporary endpoints).
+        if (spec.DeclareQueueExchange)
+        {
+            await channel.ExchangeDeclareAsync(spec.QueueName, "fanout", spec.Durable,
+                spec.AutoDelete || spec.Exclusive, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (var binding in spec.Bindings)
+        {
+            await channel.ExchangeDeclareAsync(binding.ExchangeName, binding.ExchangeType, true, false,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (spec.DeclareQueueExchange)
+            {
+                // As MassTransit binds it: the exchange of the message type (or the topic exchange) to the exchange of
+                // the queue, which is bound to the queue.
+                await channel.ExchangeBindAsync(spec.QueueName, binding.ExchangeName, binding.RoutingKey,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (spec.Exclusive)
+        {
+            // Declared by Wolverine on its listening connection when the endpoint starts.
+            return;
+        }
+
+        await DeclareQueueAndBindingsAsync(channel, spec, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task DeclareQueueAndBindingsAsync(IChannel channel, ListenerSpec spec,
+        CancellationToken cancellationToken)
+    {
+        await channel.QueueDeclareAsync(spec.QueueName, spec.Durable, spec.Exclusive, spec.AutoDelete,
+            QueueArguments(spec), cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (spec.DeclareQueueExchange)
+        {
+            await channel.QueueBindAsync(spec.QueueName, spec.QueueName, string.Empty,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!spec.DeclareQueueExchange)
+        {
+            foreach (var binding in spec.Bindings)
+            {
+                await channel.QueueBindAsync(spec.QueueName, binding.ExchangeName, binding.RoutingKey,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static Dictionary<string, object?>? QueueArguments(ListenerSpec spec) =>
+        spec.ExpiresAfter is { } expires
+            ? new Dictionary<string, object?> { ["x-expires"] = (long)expires.TotalMilliseconds }
+            : null;
+
+    private async Task SuperviseAsync(CancellationToken cancellationToken)
+    {
+        var pause = InitialPause;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(pause, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await ProbeBrokerAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    ReportBrokerFailure(e);
+                    // A refused login: Wolverine would try its connections again and again with it, one probe per round.
+                    // An unreachable broker: the connections of this host recover by themselves and take their old consumers
+                    // back with them, next to the ones a restart declares (every queue then has a consumer that receives and
+                    // forgets). The host ends with the first failed round, so that nothing of it can recover; the next
+                    // round that reaches the broker starts a new one.
+                    await FaultHostAsync(IsLoginRefused(e), cancellationToken).ConfigureAwait(false);
+
+                    pause = IsLoginRefused(e) ? LoginRefusedPause : Next(pause);
+                    continue;
+                }
+
+                if (_host == null)
+                {
+                    await EnsureHostAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                _brokerProblem = null;
+                await RestartLostQueuesAsync(cancellationToken).ConfigureAwait(false);
+                await StartPendingAsync(cancellationToken).ConfigureAwait(false);
+                pause = Problem == null ? InitialPause : Next(pause);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e) when (IsBrokerFailure(e))
+            {
+                ReportBrokerFailure(e);
+                pause = Next(pause);
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, "Supervising the event endpoints failed; trying again");
+                pause = Next(pause);
+            }
+        }
+    }
+
+    private void ReportBrokerFailure(Exception exception)
+    {
+        if (_brokerProblem == null)
+        {
+            _logger.LogError(exception, "Broker login or connection failed; events do not flow until it is back");
+        }
+
+        _brokerProblem = (IsLoginRefused(exception) ? "Broker login refused: " : "Broker not reachable: ") +
+                         exception.GetType().Name;
+    }
+
+    private static bool IsBrokerFailure(Exception exception)
+    {
+        for (var current = exception; current != null; current = current.InnerException)
+        {
+            if (current is Wolverine.Transports.BrokerInitializationException
+                or RabbitMQ.Client.Exceptions.BrokerUnreachableException
+                or RabbitMQ.Client.Exceptions.AuthenticationFailureException
+                or RabbitMQ.Client.Exceptions.PossibleAuthenticationFailureException
+                or System.Net.Sockets.SocketException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>A broker that answers but refuses the login ends the receive loops for good; an unreachable one does not.</summary>
+    private static bool IsLoginRefused(Exception exception)
+    {
+        for (var current = exception; current != null; current = current.InnerException)
+        {
+            if (current is RabbitMQ.Client.Exceptions.AuthenticationFailureException
+                or RabbitMQ.Client.Exceptions.PossibleAuthenticationFailureException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     The endpoints that received until the login was refused are faulted (one Error each, as the bus endpoints
+    ///     do), those of an unreachable broker are stopped (one Warning each, the bus endpoints retry for ever) and the
+    ///     Wolverine host is stopped; the supervisor starts it again when the broker accepts the login.
+    /// </summary>
+    private async Task FaultHostAsync(bool loginRefused, CancellationToken cancellationToken)
+    {
+        IHost? host;
+        List<string> faulted = [];
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            host = _host;
+            _host = null;
+            _runtime = null;
+            _transport = null;
+            _exchangesSeen.Clear();
+            _preparedSenders.Clear();
+            lock (_lock)
+            {
+                foreach (var registration in _registrations.Where(r => !r.Disposed))
+                {
+                    registration.Endpoint = null;
+                    if (registration.State == ListenerState.Running)
+                    {
+                        faulted.Add(registration.Spec.QueueName);
+                    }
+
+                    registration.State = ListenerState.Faulted;
+                }
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        foreach (var queue in faulted)
+        {
+            if (loginRefused)
+            {
+                _logger.LogError("Receive endpoint faulted: {Queue} (broker login refused)", queue);
+            }
+            else
+            {
+                _logger.LogWarning("Receive endpoint stopped: {Queue} (broker not reachable)", queue);
+            }
+        }
+
+        if (host == null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            await host.StopAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Stopping the event host after the refused login failed");
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     A queue that goes away with its connection (auto-delete, exclusive, non-durable) is gone while the broker keeps
+    ///     running: when the listening connection is lost and recovered, Wolverine's consumer does not declare it again.
+    ///     Every round the supervisor looks for such a queue (a passive declare: a missing queue answers 404, an exclusive
+    ///     one owned by another connection 405) and restarts its endpoint, which declares queue and bindings again.
+    /// </summary>
+    private async Task RestartLostQueuesAsync(CancellationToken cancellationToken)
+    {
+        ListenerRegistration[] volatileQueues;
+        lock (_lock)
+        {
+            volatileQueues = _registrations
+                .Where(r => r.State == ListenerState.Running && r.Endpoint != null && !r.Disposed &&
+                            (r.Spec.AutoDelete || r.Spec.Exclusive || !r.Spec.Durable))
+                .ToArray();
+        }
+
+        foreach (var registration in volatileQueues)
+        {
+            if (await QueueExistsAsync(registration.Spec.QueueName, cancellationToken).ConfigureAwait(false) != false)
+            {
+                continue;
+            }
+
+            _logger.LogWarning("The queue {Queue} is gone while the broker runs (its connection was lost); declaring it again",
+                registration.Spec.QueueName);
+            try
+            {
+                await StopListenerAsync(registration, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _logger.LogDebug(e, "Stopping the receive endpoint {Queue} before its restart failed",
+                    registration.Spec.QueueName);
+            }
+
+            registration.State = ListenerState.Faulted;
+            await TryStartAsync(registration, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>True when the queue exists (also an exclusive one of another connection), false when it is gone, null when unknown.</summary>
+    internal async Task<bool?> QueueExistsAsync(string queueName, CancellationToken cancellationToken)
+    {
+        await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_probeConnection is not { IsOpen: true })
+            {
+                _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            await channel.QueueDeclarePassiveAsync(queueName, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (RabbitMQ.Client.Exceptions.OperationInterruptedException e)
+        {
+            return e.ShutdownReason?.ReplyCode switch
+            {
+                404 => false,
+                405 => true,
+                _ => null
+            };
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _logger.LogDebug(e, "Could not look for the queue {Queue}", queueName);
+            return null;
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+
+    private static TimeSpan Next(TimeSpan pause) => TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, MaximumPause.Ticks));
+
+    /// <summary>
+    ///     A service provider that is disposed synchronously (test hosts, <c>WebApplicationFactory</c>, legacy shutdown
+    ///     code) throws for a singleton that only implements <see cref="IAsyncDisposable" />. This runs the
+    ///     asynchronous disposal on the thread pool so that it cannot deadlock on a synchronization context.
+    /// </summary>
+    public void Dispose() => Task.Run(async () => await DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await StopAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogWarning(e, "Stopping the event host failed");
+        }
+
+        await _probeGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await DropProbeConnectionAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+}
+
+internal enum ListenerState
+{
+    Pending,
+    Running,
+    Faulted
+}
+
+internal sealed class ListenerRegistration(ListenerSpec spec)
+{
+    public ListenerSpec Spec { get; } = spec;
+
+    public ListenerState State { get; set; } = ListenerState.Pending;
+
+    public bool IsDynamic { get; init; }
+
+    public bool Disposed { get; set; }
+
+    public RabbitMqQueue? Endpoint { get; set; }
+
+    public SemaphoreSlim Gate { get; } = new(1, 1);
+
+    public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+/// <summary>The receive endpoints registered at configuration time; the host starts them with the event hub.</summary>
+internal sealed class WolverineListenerRegistry
+{
+    private readonly List<ListenerSpec> _specs = [];
+
+    /// <summary>The service provider the consumers are resolved from; set when the container is built.</summary>
+    public IServiceProvider Services { get; set; } = null!;
+
+    public IReadOnlyList<ListenerSpec> Specs => _specs;
+
+    public void Add(ListenerSpec spec)
+    {
+        // One queue, several consumers of different message types (e.g. announce and withdraw of the CK method
+        // handlers): one receive endpoint with all of them, as MassTransit's endpoint of that name had.
+        var index = _specs.FindIndex(s => s.QueueName == spec.QueueName);
+        if (index < 0)
+        {
+            _specs.Add(spec);
+        }
+        else
+        {
+            _specs[index] = _specs[index].Merge(spec);
+        }
+    }
+}

@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Moq;
 using Xunit;
@@ -11,13 +10,13 @@ public class CommandSendOptionsUnitTests
     [Fact]
     public void IsMessageReturned_DirectMessageReturnedException_True()
     {
-        DistributionEventHubService.IsMessageReturned(new MessageReturnedException("returned")).Should().BeTrue();
+        DistributionEventHubService.IsMessageReturned(new RabbitMQ.Client.Exceptions.PublishReturnException(1, "returned")).Should().BeTrue();
     }
 
     [Fact]
     public void IsMessageReturned_WrappedInRequestException_True()
     {
-        var wrapped = new RequestException("request failed", new MessageReturnedException("returned"));
+        var wrapped = new InvalidOperationException("request failed", new RabbitMQ.Client.Exceptions.PublishReturnException(1, "returned"));
         DistributionEventHubService.IsMessageReturned(wrapped).Should().BeTrue();
     }
 
@@ -25,7 +24,7 @@ public class CommandSendOptionsUnitTests
     public void IsMessageReturned_InsideAggregateException_True()
     {
         var aggregate = new AggregateException(new InvalidOperationException("x"),
-            new MessageReturnedException("returned"));
+            new RabbitMQ.Client.Exceptions.PublishReturnException(1, "returned"));
         DistributionEventHubService.IsMessageReturned(aggregate).Should().BeTrue();
     }
 
@@ -57,7 +56,9 @@ public class CommandSendOptionsUnitTests
     {
         var address = new Mock<IBroadcastServiceAddress>();
         address.Setup(a => a.InstancePrefix).Returns("test");
-        var sut = new DistributionEventHubService(new Mock<IBus>().Object, address.Object);
+        var sut = new DistributionEventHubService(new Meshmakers.Octo.Common.DistributionEventHub.Scheduling.ScheduledMessagePublisher(Microsoft.Extensions.Options.Options.Create(new Meshmakers.Octo.Common.DistributionEventHub.Configuration.BrokerTransportOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<Meshmakers.Octo.Common.DistributionEventHub.Scheduling.ScheduledMessagePublisher>.Instance), address.Object,
+            new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object,
+            new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.ICommandRequestClient>().Object);
 
         var act = () => sut.GetCommandResponseAsync<object, object>("cmd", new object(), (CommandSendOptions)null!,
             TestContext.Current.CancellationToken);

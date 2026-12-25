@@ -32,6 +32,57 @@ public class DistributionEventHubConfigurationTests
     }
 
     [Fact]
+    public void AddDistributionEventHub_ProviderDisposedSynchronously_DoesNotThrow()
+    {
+        // Arrange: hosts and test harnesses that call IServiceProvider.Dispose() must be able to end the event host.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.Configure<DistributionEventHubOptions>(o =>
+        {
+            o.InstancePrefix = "test";
+            o.BrokerHost = "localhost";
+        });
+        services.AddDistributionEventHub(config =>
+        {
+            config.UniqueServiceAddress = "TestService";
+        });
+        var provider = services.BuildServiceProvider();
+        provider.GetRequiredService<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Should().NotBeNull();
+
+        // Act
+        var action = () => provider.Dispose();
+
+        // Assert
+        action.Should().NotThrow();
+    }
+
+    [Fact]
+    public void AddDistributionEventHub_ProviderDisposedSynchronously_EndsTheCommandHostAndClient()
+    {
+        // Arrange: the command consumer host and the request client are singletons too.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.Configure<DistributionEventHubOptions>(o =>
+        {
+            o.InstancePrefix = "test";
+            o.BrokerHost = "localhost";
+        });
+        services.AddDistributionEventHub(config =>
+        {
+            config.UniqueServiceAddress = "TestService";
+        });
+        var provider = services.BuildServiceProvider();
+        provider.GetRequiredService<Meshmakers.Octo.Common.DistributionEventHub.Messaging.CommandConsumerHost>().Should().NotBeNull();
+        provider.GetRequiredService<Meshmakers.Octo.Common.DistributionEventHub.Messaging.ICommandRequestClient>().Should().NotBeNull();
+
+        // Act
+        var action = () => provider.Dispose();
+
+        // Assert
+        action.Should().NotThrow();
+    }
+
+    [Fact]
     public void AddDistributionEventHub_ValidConfiguration_RegistersEventHubService()
     {
         // Arrange

@@ -10,8 +10,8 @@ applies_to: src/**/Services/*Command*.cs, src/**/SharedCommandConsumerDefinition
 competing consumers on a durable auto-delete, non-exclusive queue, senders publish to the stable exchange
 `{prefix}-{name}::send`. `CommandSendOptions.Mandatory` → `CommandNotRoutableException` within milliseconds (tests assert under 500 ms) when no consumer is
 bound. Await `EndpointHandle.WaitUntilReadyAsync()` before announcing an endpoint. Gotchas (see `docs/DEVELOPER.md`):
-MassTransit forces `exclusive` on non-durable auto-delete queues (so legacy command endpoints are single-consumer),
-publisher confirms are on by default in MassTransit 8.5.x (checked with 8.5.10), and the bus-level retry (1s/5s/15s) also re-executes
+The classic topology (as MassTransit declared it) makes non-durable auto-delete queues `exclusive` (so legacy command endpoints are single-consumer),
+publisher confirms are on (as in MassTransit 8.5.x), and the delivery retry of the command host (1s/5s/15s) also re-executes
 throwing dynamic handlers (4 executions) — method handlers must never throw.
 Review fixes (H5/M5/L7): `ExecuteDeliveredCommandHandler` overload with `CommandDeliveryInfo`
 (`Redelivered`, `RetryAttempt`, `IsPossibleDuplicate`) so non-idempotent handlers can refuse redeliveries;

@@ -1,4 +1,3 @@
-using MassTransit;
 using RabbitMQ.Client;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Configuration;
@@ -9,7 +8,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 /// </summary>
 /// <remarks>
 ///     Credentials follow MassTransit 8.5.10 exactly (AB#8623): <c>RabbitMqRegistrationBusFactory</c> passes
-///     <see cref="RabbitMqTransportOptions.User" /> / <see cref="RabbitMqTransportOptions.Pass" /> to the host only when
+///     <see cref="BrokerTransportOptions.User" /> / <see cref="BrokerTransportOptions.Pass" /> to the host only when
 ///     they are not null or whitespace, and <c>RabbitMqAddressExtensions.GetConnectionFactory</c> again sets
 ///     <see cref="ConnectionFactory.UserName" /> / <see cref="ConnectionFactory.Password" /> only when they are not null or
 ///     whitespace. Otherwise the RabbitMQ client's own defaults stay (<see cref="ConnectionFactory.DefaultUser" /> and
@@ -22,7 +21,7 @@ internal static class BrokerConnectionFactory
     /// <summary>
     ///     Creates a factory for host, port, virtual host, TLS and credentials of <paramref name="options" />.
     /// </summary>
-    public static ConnectionFactory Create(RabbitMqTransportOptions options, string clientProvidedName)
+    public static ConnectionFactory Create(BrokerTransportOptions options, string clientProvidedName)
     {
         var factory = new ConnectionFactory
         {
@@ -44,7 +43,7 @@ internal static class BrokerConnectionFactory
     ///     Applies the configured user and password the way MassTransit does: a value that is null or whitespace is not
     ///     applied, so the RabbitMQ client default stays.
     /// </summary>
-    public static void ApplyCredentials(ConnectionFactory factory, RabbitMqTransportOptions options)
+    public static void ApplyCredentials(ConnectionFactory factory, BrokerTransportOptions options)
     {
         if (!string.IsNullOrWhiteSpace(options.User))
         {

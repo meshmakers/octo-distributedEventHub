@@ -1,7 +1,7 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -19,7 +19,7 @@ public class HangfireSchedulerTopologyTests
     {
         var provider = BuildProvider("dev", setPrefixInCode: null);
 
-        provider.GetRequiredService<IOptions<HangfireEndpointOptions>>().Value.QueueName
+        provider.GetRequiredService<IOptions<HangfireSchedulerEndpointOptions>>().Value.QueueName
             .Should().Be("dev-hangfire");
     }
 
@@ -30,21 +30,41 @@ public class HangfireSchedulerTopologyTests
         // the queue name must follow the final value, not the one at call time.
         var provider = BuildProvider("fromOptions", setPrefixInCode: "Main");
 
-        provider.GetRequiredService<IOptions<HangfireEndpointOptions>>().Value.QueueName
+        provider.GetRequiredService<IOptions<HangfireSchedulerEndpointOptions>>().Value.QueueName
             .Should().Be("main-hangfire");
     }
 
     [Fact]
-    public void AddHangfireMessageScheduler_RegistersTheLegacyBindingRemover()
+    public void AddHangfireMessageScheduler_RunsTheSchedulerOnTheCommandHost_OnTheInstanceQueue()
     {
-        // Resolving every IBusObserver would need a Hangfire JobStorage (MassTransit's own observer);
-        // the descriptor is enough to prove the remover is wired, and resolving it proves its factory.
-        var services = BuildServices("dev", setPrefixInCode: null);
-        var descriptor = services.Should().ContainSingle(d =>
-            d.IsFeatureBusObserver() && d.ImplementationFactory != null).Subject;
+        // AB#11755: no MassTransit endpoint any more; the queue is an endpoint of the command consumer host.
+        using var provider = BuildProvider("dev", setPrefixInCode: null);
 
-        using var provider = services.BuildServiceProvider();
-        descriptor.ImplementationFactory!(provider).Should().BeOfType<LegacyHangfireSchedulerBindingRemover>();
+        var host = provider.GetServices<ISchedulerHost>().Should().ContainSingle().Subject
+            .Should().BeOfType<HangfireSchedulerHost>().Subject;
+        var spec = host.Spec("dev");
+
+        spec.QueueName.Should().Be("dev-hangfire");
+        spec.Durable.Should().BeTrue();
+        spec.AutoDelete.Should().BeFalse();
+        spec.Exclusive.Should().BeFalse();
+        new[] { spec.MessageType }.Concat(spec.AdditionalMessageTypes).Should()
+            .BeEquivalentTo([typeof(ScheduleRecurringCommand), typeof(CancelRecurringCommand)]);
+        spec.Bindings.Select(b => b.ExchangeName).Should().BeEquivalentTo(
+            "dev-MassTransit.Scheduling:ScheduleRecurringMessage",
+            "dev-MassTransit.Scheduling:CancelScheduledRecurringMessage");
+    }
+
+    [Fact]
+    public void SchedulingSourceExchanges_AreTheSixOfMassTransitsScheduler_WithThePrefix()
+    {
+        SchedulingNames.AllSourceExchanges("dev").Should().BeEquivalentTo(
+            "dev-MassTransit.Scheduling:ScheduleMessage",
+            "dev-MassTransit.Scheduling:ScheduleRecurringMessage",
+            "dev-MassTransit.Scheduling:CancelScheduledMessage",
+            "dev-MassTransit.Scheduling:CancelScheduledRecurringMessage",
+            "dev-MassTransit.Scheduling:PauseScheduledRecurringMessage",
+            "dev-MassTransit.Scheduling:ResumeScheduledRecurringMessage");
     }
 
     [Fact]

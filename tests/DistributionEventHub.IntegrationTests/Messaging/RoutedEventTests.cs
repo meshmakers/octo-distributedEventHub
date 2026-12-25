@@ -68,17 +68,14 @@ public class RoutedEventTests : IAsyncLifetime
     public async Task SendAsync_RoutedMessage_IsReceivedByConsumer()
     {
         // Arrange
-        var bus = _serviceProvider.GetRequiredService<IBus>();
+        var hub = _serviceProvider.GetRequiredService<IDistributionEventHubService>();
         var message = new TestRoutedMessage { Id = Guid.NewGuid().ToString(), Data = "Routed data" };
 
-        // Use MassTransit Send directly - the message type routing is configured by AddRoutedEventConsumer
-        // The endpoint name follows the pattern: {prefix}-octo::service::{MessageType.FullName}
-        var endpointName = $"{_instancePrefix.ToLower()}-octo::service::{typeof(TestRoutedMessage).FullName}";
-        var destinationUri = new Uri($"queue:{endpointName}");
+        // The queue follows the pattern: {prefix}-octo::service::{MessageType.FullName}; the hub adds the prefix.
+        var destinationUri = new Uri($"queue:octo::service::{typeof(TestRoutedMessage).FullName}");
 
         // Act
-        var endpoint = await bus.GetSendEndpoint(destinationUri);
-        await endpoint.Send(message, TestContext.Current.CancellationToken);
+        await await hub.SendAsync(destinationUri, message, TestContext.Current.CancellationToken);
 
         // Assert - Wait for message to be consumed
         await TestHelpers.WaitForCondition(
@@ -92,19 +89,17 @@ public class RoutedEventTests : IAsyncLifetime
     public async Task SendAsync_MultipleMessages_AllAreReceived()
     {
         // Arrange
-        var bus = _serviceProvider.GetRequiredService<IBus>();
-        // The endpoint name follows the pattern: {prefix}-octo::service::{MessageType.FullName}
-        var endpointName = $"{_instancePrefix.ToLower()}-octo::service::{typeof(TestRoutedMessage).FullName}";
-        var destinationUri = new Uri($"queue:{endpointName}");
+        var hub = _serviceProvider.GetRequiredService<IDistributionEventHubService>();
+        // The queue follows the pattern: {prefix}-octo::service::{MessageType.FullName}; the hub adds the prefix.
+        var destinationUri = new Uri($"queue:octo::service::{typeof(TestRoutedMessage).FullName}");
         var messages = Enumerable.Range(1, 3)
             .Select(i => new TestRoutedMessage { Id = $"routed-multi-{Guid.NewGuid():N}-{i}", Data = $"Data {i}" })
             .ToList();
 
         // Act
-        var endpoint = await bus.GetSendEndpoint(destinationUri);
         foreach (var message in messages)
         {
-            await endpoint.Send(message, TestContext.Current.CancellationToken);
+            await await hub.SendAsync(destinationUri, message, TestContext.Current.CancellationToken);
         }
 
         // Assert

@@ -6,7 +6,7 @@ Instructions for coding agents in this repository. Detail lives in `docs/`; read
 
 `octo-distributedEventHub` builds the NuGet packages `Meshmakers.Octo.Common.DistributionEventHub` and
 `Meshmakers.Octo.Common.DistributionEventHub.MongoDB`: the distributed event system of the OctoMesh services, built on
-**MassTransit** with **RabbitMQ** transport. The repository is public.
+**Wolverine** (events) and **RabbitMQ.Client** (commands) with **RabbitMQ** transport and the MassTransit wire format (AB#11755). The repository is public.
 
 ### Project Structure
 
@@ -35,8 +35,7 @@ Instructions for coding agents in this repository. Detail lives in `docs/`; read
 
 ### Dependencies
 
-Versions are in the project files (`src/DistributionEventHub/DistributionEventHub.csproj`): `MassTransit.RabbitMQ` and
-`MassTransit.Hangfire` (message scheduling) stay on 8.x, because MassTransit 9 is commercially licensed;
+Versions are in the project files (`src/DistributionEventHub/DistributionEventHub.csproj`): `WolverineFx.RabbitMQ`, `RabbitMQ.Client` and Hangfire; MassTransit is no dependency any more (MassTransit 9 is commercially licensed, the tests reference 8.5.12 only to prove the wire format);
 `MongoDB.Driver` in the MongoDB project; `Meshmakers.Common.Shared` (version `MeshmakerVersion` in
 `Directory.Build.props`).
 
@@ -121,7 +120,7 @@ must be added to the build step's project list. Set `OCTO_DEH_TEST_LOG=/path/fil
   `docs/command-endpoints.md`.
 - **Open RabbitMQ connections only through `BrokerConnectionFactory.Create`**
   (`src/DistributionEventHub/Configuration/BrokerConnectionFactory.cs:27`, the only `new ConnectionFactory` in
-  `src/`). It applies `BrokerUser` and `BrokerPassword` the way MassTransit does (null or whitespace: not applied, the
+  `src/`). It applies `BrokerUser` and `BrokerPassword` the way MassTransit 8.5.x did (null or whitespace: not applied, the
   RabbitMQ client default stays); assigning them directly fails while the bus connects when no broker user is
   configured (unit tests `tests/DistributionEventHub.UnitTests/Configuration/BrokerConnectionFactoryTests.cs:15`;
   integration test `NoBrokerUserConfigured_ConnectsWithTheMassTransitDefaults_AndBinds`,
