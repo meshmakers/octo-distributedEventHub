@@ -1,4 +1,3 @@
-using MassTransit;
 using RabbitMQ.Client;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Configuration;
