@@ -34,18 +34,28 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
 
     public static async Task<ThrowawayRabbitMq> StartAsync()
     {
-        var broker = new ThrowawayRabbitMq(GetFreePort());
-        try
+        // The chosen port can be taken by another process between the choice and Docker's bind (a test of another
+        // lane, an outgoing connection of this machine): that is no failure of the code under test, so the start
+        // chooses another port, up to three times.
+        for (var attempt = 1;; attempt++)
         {
-            await broker._container.StartAsync();
-            await broker.ControlAsync("add_user", VictimUser, VictimPassword);
-            await broker.ControlAsync("set_permissions", "-p", "/", VictimUser, ".*", ".*", ".*");
-            return broker;
-        }
-        catch
-        {
-            await broker.DisposeAsync();
-            throw;
+            var broker = new ThrowawayRabbitMq(GetFreePort());
+            try
+            {
+                await broker._container.StartAsync();
+                await broker.ControlAsync("add_user", VictimUser, VictimPassword);
+                await broker.ControlAsync("set_permissions", "-p", "/", VictimUser, ".*", ".*", ".*");
+                return broker;
+            }
+            catch (Exception e) when (attempt < 3 && e.ToString().Contains("address already in use", StringComparison.Ordinal))
+            {
+                await broker.DisposeAsync();
+            }
+            catch
+            {
+                await broker.DisposeAsync();
+                throw;
+            }
         }
     }
 
@@ -115,7 +125,8 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
 
     private static int GetFreePort()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        // Docker binds the port on every address: the port is chosen the same way.
+        using var listener = new TcpListener(IPAddress.Any, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
