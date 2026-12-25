@@ -14,6 +14,17 @@ internal class EventHubControl(IBusControl busControl, IEventMessaging events, I
     ILogger<EventHubControl> logger, IOptions<RabbitMqTransportOptions> transportOptions,
     ILoggerFactory loggerFactory, EndpointRecoverySupervisor? recovery = null) : IEventHubControl
 {
+    /// <summary>
+    ///     The bus endpoint of MassTransit carries no consumer of its own since the command clients reply on their own
+    ///     exchange (AB#11755). An idle endpoint does not notice a lost connection, so it neither reports a broker
+    ///     outage nor gives up on a refused login before the bus stops: the next start of the bus then fails on it.
+    ///     A handler keeps its consumer, and with it its health and the recovery supervisor's view, like any endpoint.
+    /// </summary>
+    private readonly ConnectHandle _busEndpointKeepAlive =
+        busControl.ConnectHandler<IdleBusEndpointMarker>(_ => Task.CompletedTask);
+
+    private sealed record IdleBusEndpointMarker;
+
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         await busControl.StartAsync(cancellationToken).ConfigureAwait(false);

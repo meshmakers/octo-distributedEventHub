@@ -110,7 +110,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         (brokerRefused - hostRefused).Should().BeLessThanOrEqualTo(3,
             "the bus supervisor costs one login per round, whatever the number of endpoints (broker total " +
             brokerRefused + ", event host " + hostRefused + ")");
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 3, Patience);
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
         var faulted = await CheckVictimHealthAsync();
         faulted.Status.Should().Be(HealthStatus.Degraded);
         faulted.Description.Should().Contain(TickQueue).And.Contain(VictimCommand,
@@ -119,8 +119,8 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         await AssertEverythingArrivesOnceAsync("after");
-        _victimLog.Count("Receive endpoint faulted: ").Should().Be(3, "one Error per endpoint and outage");
-        _victimLog.Count("Receive endpoint recovered: ").Should().Be(3);
+        _victimLog.Count("Receive endpoint faulted: ").Should().Be(4, "one Error per endpoint and outage");
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(4);
         (await CheckVictimHealthAsync()).Status.Should().Be(HealthStatus.Healthy);
         _received.Count("tick", "queued").Should().Be(1,
             "a tick sent during the outage waits in the durable queue. Queues after the send: " + queuesAfterSend +
@@ -128,15 +128,15 @@ public class EndpointRecoveryTests : IAsyncLifetime
     }
 
     /// <summary>
-    ///     An endpoint removed during the outage stays removed; the others recover. The process has sent no command yet, so
-    ///     its reply endpoint is idle and does not give up: its first command after the outage must still get the reply.
+    ///     An endpoint removed during the outage stays removed; the others recover (broadcast, command and bus endpoint,
+    ///     which a handler keeps active). The first command of the process after the outage must still get its reply.
     /// </summary>
     [Fact]
     public async Task EndpointRemovedDuringTheOutage_IsNotStartedAgain()
     {
         await _broker.RefuseVictimLoginsAsync();
         await WaitUntilEveryEndpointGaveUpAsync(1);
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 3, Patience);
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
         await _ticks.DisposeAsync();
         await SendTickAsync("removed");
         await _broker.AcceptVictimLoginsAsync();
@@ -144,7 +144,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         (await RequestAsync(_peer, VictimCommand, "after")).Id.Should().Be("after");
         (await RequestAsync(_victim, PeerCommand, "first")).Id.Should().Be("first");
-        _victimLog.Count("Receive endpoint recovered: ").Should().Be(2);
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(3);
         _received.Count("tick", "removed").Should().Be(0);
 
         // The message is still in the durable queue: a new registration under the same name gets it, so nobody else did.
@@ -167,11 +167,24 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await AssertEverythingArrivesOnceAsync("before");
         await _broker.RefuseVictimLoginsAsync();
         await WaitUntilEveryEndpointGaveUpAsync();
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 3, Patience);
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
 
         var control = _victim.GetRequiredService<IEventHubControl>();
         await control.StopAsync(TestContext.Current.CancellationToken);
-        await control.StartAsync(TestContext.Current.CancellationToken);
+        try
+        {
+            await control.StartAsync(TestContext.Current.CancellationToken);
+        }
+        catch (Exception e)
+        {
+            throw new InvalidOperationException("Start failed. Gave up before the stop: " +
+                                                string.Join(", ", _gaveUp.Endpoints.Keys) + ". Bus endpoints now: " +
+                                                string.Join(", ", _victim.GetRequiredService<IBusControl>()
+                                                    .CheckHealth().Endpoints.Select(x => $"{x.Key}={x.Value.Status}")) +
+                                                ". Faults: " + string.Join(" | ", _gaveUp.LastFaults) +
+                                                ". Log: " + _victimLog.Tail(30), e);
+        }
+
         await _broker.AcceptVictimLoginsAsync();
 
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
@@ -251,11 +264,11 @@ public class EndpointRecoveryTests : IAsyncLifetime
     }
 
     /// <summary>
-    ///     The endpoints of the bus (the command endpoint; the reply exchange of a command client is not a bus endpoint); broadcast and ticks run on the event host, which reports
+    ///     The endpoints of the bus (the command endpoint and the bus endpoint, which a handler keeps alive); broadcast and ticks run on the event host, which reports
     ///     through its health check and its log. Read from the endpoint events, not from MassTransit's log: its log
     ///     context belongs to the first bus of the process, which is the peer's.
     /// </summary>
-    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 1)
+    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 2)
     {
         try
         {
@@ -285,13 +298,28 @@ public class EndpointRecoveryTests : IAsyncLifetime
         .ToDictionary(f => f[0], f => int.Parse(f[^1]));
 
     /// <summary>The bus endpoints and the event host of every process are healthy, or all of them are not.</summary>
-    private static Task WaitUntilAllEndpointsAsync(bool healthy, params ServiceProvider[] processes) =>
-        TestHelpers.WaitForCondition(() => processes.All(process =>
-            process.GetRequiredService<IBusControl>().CheckHealth().Endpoints.Values
-                .All(e => e.Status == BusHealthStatus.Healthy == healthy) &&
-            process.GetRequiredService<HealthCheckService>()
-                .CheckHealthAsync(r => r.Name == "EventHubEvents").GetAwaiter().GetResult()
-                .Status == HealthStatus.Healthy == healthy), Patience);
+    private static async Task WaitUntilAllEndpointsAsync(bool healthy, params ServiceProvider[] processes)
+    {
+        try
+        {
+            await TestHelpers.WaitForCondition(() => processes.All(process =>
+                process.GetRequiredService<IBusControl>().CheckHealth().Endpoints.Values
+                    .All(e => e.Status == BusHealthStatus.Healthy == healthy) &&
+                process.GetRequiredService<HealthCheckService>()
+                    .CheckHealthAsync(r => r.Name == "EventHubEvents").GetAwaiter().GetResult()
+                    .Status == HealthStatus.Healthy == healthy), Patience);
+        }
+        catch (TimeoutException e)
+        {
+            var states = processes.Select(process =>
+                "bus: " + string.Join(", ", process.GetRequiredService<IBusControl>().CheckHealth().Endpoints
+                    .Select(x => $"{x.Key}={x.Value.Status}")) + "; events: " + process
+                    .GetRequiredService<HealthCheckService>().CheckHealthAsync(r => r.Name == "EventHubEvents")
+                    .GetAwaiter().GetResult().Status);
+            throw new TimeoutException($"Not all endpoints are {(healthy ? "healthy" : "unhealthy")}: " +
+                                       string.Join(" || ", states), e);
+        }
+    }
 
     /// <summary>The bus endpoints (<c>EventHubEndpoints</c>) and the event endpoints (<c>EventHubEvents</c>) as one result.</summary>
     private async Task<(HealthStatus Status, string Description)> CheckVictimHealthAsync()
