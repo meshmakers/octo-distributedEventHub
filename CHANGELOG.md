@@ -16,6 +16,15 @@ until a release assigns the version.
   Hangfire.Mongo database (tests: `SchedulerInteropTests`, command and event tests against a real MassTransit 8.5.12 bus).
   Broker settings stay under the same `DistributionEventHub` keys (`BrokerHost`, `BrokerPort`, `BrokerUser`,
   `BrokerPassword`); the options type is the hub's own `BrokerTransportOptions`.
+- A command is one trace from the caller to the handler (decision of AB#11755): the request client writes the W3C trace
+  context of its send span (`<exchange> send`, Producer) into the request envelope and the AMQP headers as `MT-Activity-Id`,
+  the header MassTransit 8.5.12 used (the hub adds `MT-Activity-Tracestate`, which MassTransit ignores), and the command host
+  restores it and runs the handler inside the process span (`<queue> process`, Consumer). Both spans are on the new
+  `ActivitySource` `Meshmakers.Octo.DistributionEventHub`; a tracer provider must subscribe to it by name
+  (`AddObservability()` of common-services does). Between a replica on MassTransit 8.5.12 and one of this release the trace
+  is the same in both directions (tests: `CommandTraceTests`). Before, MassTransit's own source `MassTransit` carried these
+  spans; the name changes for dashboards and `OTEL_DOTNET_AUTO_TRACES_ADDITIONAL_SOURCES`. Events keep Wolverine's source
+  `Wolverine`.
 - `AutomaticallyStartBusDuringStartup` starts the event host only; command consumers start with
   `IEventHubControl.StartAsync` as before. A failed start is recorded in the health check `masstransit-bus`
   (`data.StartFailed`, `data.StartError`), which the adapter's endpoint monitor reports as a problem.

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -81,13 +82,29 @@ internal sealed class CommandRequestClient : ICommandRequestClient, IDisposable,
         _pending[requestId] = pending;
         try
         {
-            var body = MassTransitEnvelopeCodec.WriteRequest(request, requestId, ReplyAddress,
-                MassTransitEnvelopeCodec.BuildAddress(_transportOptions.Value.Host, _transportOptions.Value.Port,
-                    _transportOptions.Value.VHost, _transportOptions.Value.UseSsl, target.ExchangeName, false),
-                options.TimeToLive, Guid.NewGuid());
-            var properties = MassTransitEnvelopeCodec.Properties(options.Persistent, options.TimeToLive);
+            // The send span ends with the publish; the trace context of it travels in the envelope and the AMQP headers
+            // (the form of MassTransit 8.5.12), so the process span of the receiver is its child.
+            using (var send = CommandDiagnostics.StartSend(target.ExchangeName))
+            {
+                var (traceParent, traceState) = CommandDiagnostics.Context(send);
+                var body = MassTransitEnvelopeCodec.WriteRequest(request, requestId, ReplyAddress,
+                    MassTransitEnvelopeCodec.BuildAddress(_transportOptions.Value.Host, _transportOptions.Value.Port,
+                        _transportOptions.Value.VHost, _transportOptions.Value.UseSsl, target.ExchangeName, false),
+                    options.TimeToLive, Guid.NewGuid(), traceParent, traceState);
+                var properties = MassTransitEnvelopeCodec.Properties(options.Persistent, options.TimeToLive);
+                CommandDiagnostics.WriteAmqpHeaders(properties, traceParent, traceState);
 
-            await PublishAsync(target, body, properties, options.Mandatory, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await PublishAsync(target, body, properties, options.Mandatory, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    send?.SetStatus(ActivityStatusCode.Error, e.Message);
+                    throw;
+                }
+            }
 
             IncomingEnvelope response;
             try

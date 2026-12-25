@@ -760,6 +760,9 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
 
             var delivery = new CommandDeliveryInfo(args.Redelivered, 0, 0,
                 Guid.TryParse(envelope.MessageId, out var messageId) ? messageId : null);
+            // The process span joins the trace of the sender (also a MassTransit 8.5.12 sender) and is the current
+            // activity of the handler, so the spans the handler starts are in the same trace.
+            using var process = CommandDiagnostics.StartProcess(spec.QueueName, envelope, args.BasicProperties);
             for (var attempt = 0;; attempt++)
             {
                 try
@@ -771,6 +774,7 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
                 catch (Exception e) when (e is not OutOfMemoryException &&
                                           !(e is OperationCanceledException && _host._stopping.IsCancellationRequested))
                 {
+                    process?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, e.Message);
                     if (spec.SuppressFaults)
                     {
                         // Swallowed on purpose: a rethrow would retry the handler and send a fault carrying the full

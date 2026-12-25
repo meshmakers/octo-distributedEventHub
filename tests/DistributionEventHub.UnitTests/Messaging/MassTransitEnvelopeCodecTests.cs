@@ -30,6 +30,32 @@ public class MassTransitEnvelopeCodecTests
         MassTransitEnvelopeCodec.Deserialize(read.Message!.Value, typeof(Ping)).Should().Be(new Ping("t1", 3));
     }
 
+    public record Wrapped<T>(T Value);
+
+    [Fact]
+    public void Urn_OfAClosedGenericResponse_IsWrittenTheMassTransitWay()
+    {
+        var ns = typeof(Ping).Namespace;
+        var outer = "MassTransitEnvelopeCodecTests+";
+
+        MassTransitEnvelopeCodec.Urn(typeof(Wrapped<Pong>))
+            .Should().Be($"urn:message:{ns}:{outer}Wrapped[[{ns}:{outer}Pong]]");
+        MassTransitEnvelopeCodec.Urn(typeof(Wrapped<Wrapped<Ping>>))
+            .Should().Be($"urn:message:{ns}:{outer}Wrapped[[{ns}:{outer}Wrapped[[{ns}:{outer}Ping]]]]");
+        MassTransitEnvelopeCodec.FaultUrn(typeof(Ping))
+            .Should().Be($"urn:message:MassTransit:Fault[[{ns}:{outer}Ping]]");
+    }
+
+    [Fact]
+    public void Response_OfAGenericType_CarriesItsGenericUrn()
+    {
+        var bytes = MassTransitEnvelopeCodec.WriteResponse(new Wrapped<Pong>(new Pong("x")), "req-1",
+            "rabbitmq://host/cmd", Guid.NewGuid().ToString());
+        var read = MassTransitEnvelopeCodec.TryRead(bytes);
+
+        read!.MessageTypes.Should().ContainSingle().Which.Should().Be(MassTransitEnvelopeCodec.Urn(typeof(Wrapped<Pong>)));
+    }
+
     [Fact]
     public void Request_BodyIsCamelCaseJson()
     {
@@ -81,6 +107,27 @@ public class MassTransitEnvelopeCodecTests
     public void ExchangeName_IsTheLastPathSegment(string address, string expected)
     {
         MassTransitEnvelopeCodec.ExchangeNameOf(address).Should().Be(expected);
+    }
+
+    [Fact]
+    public void Request_CarriesTheTraceContextInTheMassTransitHeaderForm()
+    {
+        const string traceParent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        var bytes = MassTransitEnvelopeCodec.WriteRequest(new Ping("t1", 3), "r", "a", "b", null, Guid.NewGuid(),
+            traceParent, "vendor=1");
+
+        Encoding.UTF8.GetString(bytes).Should().Contain("\"headers\":{\"MT-Activity-Id\":\"" + traceParent + "\"");
+        var read = MassTransitEnvelopeCodec.TryRead(bytes)!;
+        read.TraceParent.Should().Be(traceParent);
+        read.TraceState.Should().Be("vendor=1");
+    }
+
+    [Fact]
+    public void Request_WithoutTraceContext_WritesNoHeaders()
+    {
+        var bytes = MassTransitEnvelopeCodec.WriteRequest(new Ping("t1", 3), "r", "a", "b", null, Guid.NewGuid());
+
+        MassTransitEnvelopeCodec.TryRead(bytes)!.TraceParent.Should().BeNull();
     }
 
     [Fact]

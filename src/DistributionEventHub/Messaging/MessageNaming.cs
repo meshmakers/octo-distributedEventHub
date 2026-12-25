@@ -37,6 +37,37 @@ internal static class MessageNaming
         });
     }
 
+    /// <summary>
+    ///     The name a message type carries inside a URN. Unlike <see cref="GetEntityName" /> it accepts closed generic
+    ///     types, because command responses are generic (<c>EnumCommandResponse&lt;T&gt;</c>) and travel only as
+    ///     a payload with a URN, never as an exchange. MassTransit 8.5.12 writes them as
+    ///     <c>Namespace:Name[[ArgNamespace:ArgName],[ArgNamespace:ArgName]]</c>; old instances on the same broker match on exactly that.
+    /// </summary>
+    internal static string GetUrnEntityName(Type messageType)
+    {
+        if (!messageType.IsGenericType)
+        {
+            return GetEntityName(messageType);
+        }
+
+        var definition = messageType.GetGenericTypeDefinition();
+        var name = definition.Name;
+        var tick = name.IndexOf('`');
+        if (tick >= 0)
+        {
+            name = name[..tick];
+        }
+
+        for (var outer = definition.DeclaringType; outer != null; outer = outer.DeclaringType)
+        {
+            name = outer.Name + "+" + name;
+        }
+
+        var arguments = string.Join("],[", messageType.GetGenericArguments().Select(GetUrnEntityName));
+        var fullName = string.IsNullOrEmpty(definition.Namespace) ? name : definition.Namespace + ":" + name;
+        return fullName + "[[" + arguments + "]]";
+    }
+
     /// <summary>The fanout exchange of a message type, with the instance prefix.</summary>
     internal static string GetMessageExchangeName(string instancePrefix, Type messageType)
     {

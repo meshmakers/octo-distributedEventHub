@@ -14,7 +14,9 @@ internal sealed record IncomingEnvelope(
     string? FaultAddress,
     string? SourceAddress,
     IReadOnlyList<string> MessageTypes,
-    JsonElement? Message);
+    JsonElement? Message,
+    string? TraceParent = null,
+    string? TraceState = null);
 
 /// <summary>
 ///     Reads and writes the MassTransit envelope (<c>application/vnd.masstransit+json</c>) of requests, responses and
@@ -30,16 +32,28 @@ internal static class MassTransitEnvelopeCodec
     private static readonly JsonSerializerOptions Options = SystemTextJsonSerializer.DefaultOptions();
 
     /// <summary>The URN of a message type: <c>urn:message:Namespace:Type</c>.</summary>
-    internal static string Urn(Type messageType) => "urn:message:" + MessageNaming.GetEntityName(messageType);
+    internal static string Urn(Type messageType) => "urn:message:" + MessageNaming.GetUrnEntityName(messageType);
 
     /// <summary>The URN of the fault of a request type: <c>urn:message:MassTransit:Fault[[Namespace:Type]]</c>.</summary>
-    internal static string FaultUrn(Type requestType) => FaultUrnPrefix + "[[" + MessageNaming.GetEntityName(requestType) + "]]";
+    internal static string FaultUrn(Type requestType) => FaultUrnPrefix + "[[" + MessageNaming.GetUrnEntityName(requestType) + "]]";
 
     internal static byte[] WriteRequest(object message, string requestId, string responseAddress,
-        string destinationAddress, TimeSpan? timeToLive, Guid conversationId)
+        string destinationAddress, TimeSpan? timeToLive, Guid conversationId, string? traceParent = null,
+        string? traceState = null)
     {
+        Dictionary<string, string>? headers = null;
+        if (traceParent != null)
+        {
+            headers = new Dictionary<string, string> { [CommandDiagnostics.TraceParentHeader] = traceParent };
+            if (!string.IsNullOrEmpty(traceState))
+            {
+                headers[CommandDiagnostics.TraceStateHeader] = traceState;
+            }
+        }
+
         return Serialize(new Envelope
         {
+            Headers = headers,
             MessageId = Guid.NewGuid().ToString(),
             RequestId = requestId,
             ConversationId = conversationId.ToString(),
@@ -171,8 +185,17 @@ internal static class MassTransitEnvelopeCodec
             }
 
             JsonElement? message = root.TryGetProperty("message", out var body) ? body.Clone() : null;
+            string? traceParent = null;
+            string? traceState = null;
+            if (root.TryGetProperty("headers", out var headers) && headers.ValueKind == JsonValueKind.Object)
+            {
+                traceParent = Text(headers, CommandDiagnostics.TraceParentHeader);
+                traceState = Text(headers, CommandDiagnostics.TraceStateHeader);
+            }
+
             return new IncomingEnvelope(Text(root, "messageId"), Text(root, "requestId"), Text(root, "conversationId"),
-                Text(root, "responseAddress"), Text(root, "faultAddress"), Text(root, "sourceAddress"), types, message);
+                Text(root, "responseAddress"), Text(root, "faultAddress"), Text(root, "sourceAddress"), types, message,
+                traceParent, traceState);
         }
         catch (JsonException)
         {
@@ -241,6 +264,7 @@ internal static class MassTransitEnvelopeCodec
         public string? MessageId { get; set; }
         public string? RequestId { get; set; }
         public string? ConversationId { get; set; }
+        public Dictionary<string, string>? Headers { get; set; }
         public string? SourceAddress { get; set; }
         public string? ResponseAddress { get; set; }
         public string? DestinationAddress { get; set; }
