@@ -1,8 +1,6 @@
-using MassTransit.Scheduling;
-
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 
-internal class OctoRecurringSchedule(RecurringSchedulingOptions recurringSchedulingOptions) : RecurringSchedule
+internal class OctoRecurringSchedule(RecurringSchedulingOptions recurringSchedulingOptions)
 {
     public string TimeZoneId { get; } = ResolveTimeZoneId(recurringSchedulingOptions);
     public DateTimeOffset StartTime { get; } = recurringSchedulingOptions.StartTime;
@@ -11,7 +9,7 @@ internal class OctoRecurringSchedule(RecurringSchedulingOptions recurringSchedul
     public string ScheduleGroup { get; } = recurringSchedulingOptions.ScheduleGroup;
     public string CronExpression { get; } = recurringSchedulingOptions.CronExpression;
     public string Description { get; } = recurringSchedulingOptions.Description;
-    public MissedEventPolicy MisfirePolicy { get; } = (MissedEventPolicy) recurringSchedulingOptions.MisfirePolicy;
+    public SchedulingMissedEventPolicy MisfirePolicy { get; } = recurringSchedulingOptions.MisfirePolicy;
 
     private static string ResolveTimeZoneId(RecurringSchedulingOptions options)
     {

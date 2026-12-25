@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 
@@ -19,6 +20,11 @@ internal static class MessageNaming
             {
                 throw new NotSupportedException(
                     $"The generic message type {type} is not supported on the event endpoints; use a plain message type.");
+            }
+
+            if (type.GetCustomAttribute<MessageUrnAttribute>() is { } urn)
+            {
+                return urn.EntityName;
             }
 
             var name = type.Name;
@@ -42,4 +48,16 @@ internal static class MessageNaming
     {
         return queueName + "_error";
     }
+}
+
+
+/// <summary>
+///     Gives a message type of this library the entity name (<c>Namespace:Type</c>) of a type of another library that
+///     travels on the same wire, so that the exchange and the URN stay what MassTransit 8.5.12 wrote (the scheduling
+///     messages of <c>MassTransit.Scheduling</c>).
+/// </summary>
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface)]
+internal sealed class MessageUrnAttribute(string entityName) : Attribute
+{
+    public string EntityName { get; } = entityName;
 }

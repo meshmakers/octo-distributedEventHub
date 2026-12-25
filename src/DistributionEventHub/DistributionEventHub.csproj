@@ -21,6 +21,7 @@
         <PackageReference Include="Meshmakers.Common.Shared" Version="$(MeshmakerVersion)" />
         <PackageReference Include="MassTransit.RabbitMQ" Version="8.5.12" />
         <PackageReference Include="MassTransit.Hangfire" Version="8.5.12" />
+        <PackageReference Include="Hangfire.Core" Version="1.8.25" />
         <PackageReference Include="WolverineFx.RabbitMQ" Version="7.4.2" />
         <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
         <PackageReference Include="Microsoft.Extensions.Options" Version="10.0.15" />

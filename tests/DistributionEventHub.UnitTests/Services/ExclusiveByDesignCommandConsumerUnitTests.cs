@@ -178,7 +178,7 @@ public class ExclusiveByDesignCommandConsumerUnitTests
         var logger = new CapturingLogger<EventHubControl>();
         var sut = new EventHubControl(bus.Object,
             new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object, address.Object, logger,
-            Options.Create(new BrokerTransportOptions()), NullLoggerFactory.Instance, host);
+            Options.Create(new BrokerTransportOptions()), NullLoggerFactory.Instance, host, []);
         return (sut, host, logger);
     }
 

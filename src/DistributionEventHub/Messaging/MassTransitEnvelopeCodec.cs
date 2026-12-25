@@ -53,6 +53,44 @@ internal static class MassTransitEnvelopeCodec
         });
     }
 
+    /// <summary>The message types an envelope of <paramref name="type" /> carries: the type, then its bases and interfaces of this world.</summary>
+    internal static string[] MessageTypeUrns(Type type)
+    {
+        var types = new List<Type> { type };
+        for (var parent = type.BaseType; parent != null && parent != typeof(object); parent = parent.BaseType)
+        {
+            types.Add(parent);
+        }
+
+        types.AddRange(type.GetInterfaces());
+        return types
+            .Where(t => !t.IsGenericType && t.Namespace is { } ns &&
+                        !ns.StartsWith("System", StringComparison.Ordinal) &&
+                        !ns.StartsWith("Microsoft", StringComparison.Ordinal))
+            .Select(Urn).Distinct().ToArray();
+    }
+
+    /// <summary>The body of a message as an element, written with the options of the envelope.</summary>
+    internal static JsonElement ToElement(object message) => JsonSerializer.SerializeToElement(message, Options);
+
+    /// <summary>
+    ///     An envelope of <paramref name="message" /> with the given message types, as MassTransit publishes or sends it
+    ///     (the body of a scheduling command, the body of a scheduled message).
+    /// </summary>
+    internal static byte[] WriteMessage(object message, string[] messageTypes, string? messageId,
+        string? destinationAddress = null, string? conversationId = null)
+    {
+        return Serialize(new Envelope
+        {
+            MessageId = messageId,
+            ConversationId = conversationId,
+            DestinationAddress = destinationAddress,
+            MessageType = messageTypes,
+            Message = message,
+            SentTime = DateTime.UtcNow
+        });
+    }
+
     internal static byte[] WriteResponse(object response, string requestId, string destinationAddress,
         string? conversationId)
     {

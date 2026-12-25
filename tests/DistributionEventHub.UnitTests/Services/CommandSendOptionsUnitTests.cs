@@ -57,7 +57,7 @@ public class CommandSendOptionsUnitTests
     {
         var address = new Mock<IBroadcastServiceAddress>();
         address.Setup(a => a.InstancePrefix).Returns("test");
-        var sut = new DistributionEventHubService(new Mock<IBus>().Object, address.Object,
+        var sut = new DistributionEventHubService(new Meshmakers.Octo.Common.DistributionEventHub.Scheduling.ScheduledMessagePublisher(Microsoft.Extensions.Options.Options.Create(new Meshmakers.Octo.Common.DistributionEventHub.Configuration.BrokerTransportOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<Meshmakers.Octo.Common.DistributionEventHub.Scheduling.ScheduledMessagePublisher>.Instance), address.Object,
             new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object,
             new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.ICommandRequestClient>().Object);
 

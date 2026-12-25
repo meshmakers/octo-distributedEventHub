@@ -44,7 +44,7 @@ internal interface ICommandRequestClient
 ///     address of the reply exchange of this process, the response (or the fault) comes back on that exchange with the
 ///     same request id. Requests and responses of MassTransit 8.5.12 and of this library are interchangeable.
 /// </summary>
-internal sealed class CommandRequestClient : ICommandRequestClient, IAsyncDisposable
+internal sealed class CommandRequestClient : ICommandRequestClient, IDisposable, IAsyncDisposable
 {
     private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILogger<CommandRequestClient> _logger;
@@ -237,6 +237,9 @@ internal sealed class CommandRequestClient : ICommandRequestClient, IAsyncDispos
             }
         }
     }
+
+    /// <summary>Synchronous disposal of a service provider (see <see cref="CommandConsumerHost" />).</summary>
+    public void Dispose() => Task.Run(async () => await DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
 
     public async ValueTask DisposeAsync()
     {

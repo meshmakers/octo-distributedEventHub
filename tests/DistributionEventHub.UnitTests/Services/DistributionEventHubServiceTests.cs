@@ -31,7 +31,7 @@ public class DistributionEventHubServiceTests
                 _sent = (queue, "queue", null, message, token))
             .Returns(Task.CompletedTask);
 
-        _sut = new DistributionEventHubService(new Mock<IBus>().Object, serviceAddressMock.Object,
+        _sut = new DistributionEventHubService(new Meshmakers.Octo.Common.DistributionEventHub.Scheduling.ScheduledMessagePublisher(Microsoft.Extensions.Options.Options.Create(new Meshmakers.Octo.Common.DistributionEventHub.Configuration.BrokerTransportOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<Meshmakers.Octo.Common.DistributionEventHub.Scheduling.ScheduledMessagePublisher>.Instance), serviceAddressMock.Object,
             _eventsMock.Object, new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.ICommandRequestClient>().Object);
     }
 

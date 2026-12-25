@@ -3,6 +3,7 @@ using MassTransit;
 using MassTransit.RabbitMqTransport;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -13,7 +14,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// </summary>
 internal class EventHubControl(IBusControl busControl, IEventMessaging events, IBroadcastServiceAddress serviceAddress,
     ILogger<EventHubControl> logger, IOptions<BrokerTransportOptions> transportOptions,
-    ILoggerFactory loggerFactory, CommandConsumerHost commands)
+    ILoggerFactory loggerFactory, CommandConsumerHost commands, IEnumerable<ISchedulerHost> schedulers)
     : IEventHubControl
 {
     /// <summary>
@@ -31,6 +32,12 @@ internal class EventHubControl(IBusControl busControl, IEventMessaging events, I
     {
         await busControl.StartAsync(cancellationToken).ConfigureAwait(false);
         await events.StartAsync(cancellationToken).ConfigureAwait(false);
+        // The schedulers register their endpoints on the command host and start their Hangfire server first.
+        foreach (var scheduler in schedulers)
+        {
+            await scheduler.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         await commands.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -38,6 +45,11 @@ internal class EventHubControl(IBusControl busControl, IEventMessaging events, I
     {
         try
         {
+            foreach (var scheduler in schedulers)
+            {
+                await scheduler.StopAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await commands.StopAsync(cancellationToken).ConfigureAwait(false);
             await events.StopAsync(cancellationToken).ConfigureAwait(false);
         }

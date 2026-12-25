@@ -1,5 +1,8 @@
 using MassTransit;
 using MassTransit.Configuration;
+using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
@@ -208,18 +211,19 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
     {
         UsePublishMessageScheduler = true;
 
-        _busConfigurator.AddPublishMessageScheduler();
-
-        // AB#5867: the scheduler endpoint is instance-scoped. MassTransit's HangfireEndpointDefinition
-        // ignores the endpoint name formatter, so without this every instance consumed the same
-        // "hangfire" queue and a schedule could be stored by another instance's bot service, where
-        // RemoveRecurringJobsByScheduleGroup never reaches it. Read lazily: InstancePrefix may still be
-        // set after this call.
-        _busConfigurator.AddHangfireConsumers(o => o.QueueName = HangfireSchedulerTopology.GetQueueName(InstancePrefix));
-        serviceCollection.AddBusObserver(sp => new LegacyHangfireSchedulerBindingRemover(
-            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<BrokerTransportOptions>>(),
-            () => InstancePrefix,
-            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LegacyHangfireSchedulerBindingRemover>>()));
+        // AB#11755: the scheduler runs on the command host, no longer on MassTransit: the scheduling commands of
+        // MassTransit's wire format arrive on the instance's scheduler queue and become Hangfire recurring jobs under the
+        // type names of MassTransit.Hangfire, so a release before this one runs the jobs of this one and the other way
+        // round. The queue is instance-scoped (AB#5867): MassTransit's endpoint definition used the un-prefixed name
+        // for every instance, and a schedule stored by the scheduler of another instance on a shared broker could never
+        // be removed again. The prefix is read when the host starts: InstancePrefix may still be set after this call.
+        MassTransitHangfireTypeMap.Install();
+        serviceCollection.AddOptions<HangfireSchedulerEndpointOptions>()
+            .Configure(o => o.QueueName = HangfireSchedulerTopology.GetQueueName(InstancePrefix));
+        serviceCollection.TryAddSingleton<ScheduledMessagePublisher>();
+        serviceCollection.TryAddTransient<ScheduleJob>();
+        serviceCollection.TryAddSingleton<HangfireSchedulerHost>();
+        serviceCollection.AddSingleton<ISchedulerHost>(sp => sp.GetRequiredService<HangfireSchedulerHost>());
     }
 
     internal void ConfigureMassTransit(Action<IBusRegistrationConfigurator> action)

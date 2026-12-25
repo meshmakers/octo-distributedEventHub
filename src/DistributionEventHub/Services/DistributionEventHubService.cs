@@ -1,9 +1,9 @@
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 
-internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress serviceAddress,
+internal class DistributionEventHubService(ScheduledMessagePublisher scheduler, IBroadcastServiceAddress serviceAddress,
     IEventMessaging events, ICommandRequestClient commandClient)
     : IDistributionEventHubService
 {
@@ -13,14 +13,52 @@ internal class DistributionEventHubService(IBus bus, IBroadcastServiceAddress se
         var recurringSchedule = new OctoRecurringSchedule(recurringSchedulingOptions);
         var prefixedDestinationQueueAddress =
             CacheCommon.ApplyInstancePrefixToUri(serviceAddress.InstancePrefix, new Uri(destinationQueueAddress));
-        
-        await bus.ScheduleRecurringSend(prefixedDestinationQueueAddress, recurringSchedule, message)
+
+        // The command of MassTransit's scheduler, published to the exchange of its message type as MassTransit
+        // publishes it: the scheduler of this instance (the bot service, or one of MassTransit's of an older release)
+        // stores it as a Hangfire recurring job.
+        var command = new ScheduleRecurringCommand
+        {
+            CorrelationId = Guid.NewGuid(),
+            Schedule = new RecurringScheduleBody
+            {
+                TimeZoneId = recurringSchedule.TimeZoneId,
+                StartTime = recurringSchedule.StartTime,
+                EndTime = recurringSchedule.EndTime,
+                ScheduleId = recurringSchedule.ScheduleId,
+                ScheduleGroup = recurringSchedule.ScheduleGroup,
+                CronExpression = recurringSchedule.CronExpression,
+                Description = recurringSchedule.Description,
+                MisfirePolicy = (int)recurringSchedule.MisfirePolicy
+            },
+            PayloadType = MassTransitEnvelopeCodec.MessageTypeUrns(typeof(T)),
+            Destination = prefixedDestinationQueueAddress.ToString(),
+            Payload = MassTransitEnvelopeCodec.ToElement(message)
+        };
+        await PublishSchedulingAsync(SchedulingNames.ScheduleRecurringExchange(serviceAddress.InstancePrefix), command)
             .ConfigureAwait(false);
     }
 
     public async Task CancelScheduledRecurringSendAsync(string scheduleId, string scheduleGroup)
     {
-        await bus.CancelScheduledRecurringSend(scheduleId, scheduleGroup).ConfigureAwait(false);
+        var command = new CancelRecurringCommand
+        {
+            CorrelationId = Guid.NewGuid(),
+            Timestamp = DateTime.UtcNow,
+            ScheduleId = scheduleId,
+            ScheduleGroup = scheduleGroup
+        };
+        await PublishSchedulingAsync(SchedulingNames.CancelRecurringExchange(serviceAddress.InstancePrefix), command)
+            .ConfigureAwait(false);
+    }
+
+    private async Task PublishSchedulingAsync(string exchange, object command)
+    {
+        var body = MassTransitEnvelopeCodec.WriteMessage(command, [MassTransitEnvelopeCodec.Urn(command.GetType())],
+            Guid.NewGuid().ToString());
+        await scheduler.PublishAsync(exchange, body,
+            MassTransitEnvelopeCodec.Properties(true, null, Guid.NewGuid().ToString()), CancellationToken.None)
+            .ConfigureAwait(false);
     }
 
     public async Task PublishAsync<T>(T message, CancellationToken? cancellationToken = null) where T : class

@@ -4,6 +4,7 @@ using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.DependencyInjection;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas;
 using Meshmakers.Octo.Common.DistributionEventHub.Sagas.Defaults;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
@@ -100,6 +101,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(listenerRegistry);
         services.AddSingleton(commandRegistry);
         services.AddSingleton<CommandConsumerHost>();
+        services.TryAddSingleton<ScheduledMessagePublisher>();
         services.AddSingleton<CommandRequestClient>();
         services.AddSingleton<ICommandRequestClient>(sp => sp.GetRequiredService<CommandRequestClient>());
         services.AddSingleton<WolverineMessagingHost>();
@@ -138,21 +140,10 @@ public static class ServiceCollectionExtensions
                 });
             }
 
-            var prefixedSchedulerAddress = CacheCommon.ApplyInstancePrefixToUri(configuration.InstancePrefix,
-                new Uri(configuration.SchedulerEndpointAddress));
-            x.AddMessageScheduler(prefixedSchedulerAddress);
-
             x.UsingRabbitMq((context, cfg) =>
             {
                 try
                 {
-                    if (configuration.UsePublishMessageScheduler)
-                    {
-                        cfg.UsePublishMessageScheduler();
-                    }
-
-                    cfg.UseMessageScheduler(prefixedSchedulerAddress);
-
                     // Bounded in-process retry for every consumer so a transient failure (e.g. the
                     // identity CK not yet imported at cold start, or a brief MongoDB blip) is retried
                     // instead of faulting the message on the first error. OctoMesh consumers are

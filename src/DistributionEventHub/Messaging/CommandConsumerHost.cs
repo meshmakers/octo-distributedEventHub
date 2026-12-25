@@ -25,6 +25,9 @@ internal sealed class CommandEndpointSpec
 
     public required Type MessageType { get; init; }
 
+    /// <summary>Further message types the endpoint handles (the scheduler queue takes two commands); the handler tells them apart.</summary>
+    public IReadOnlyList<Type> AdditionalMessageTypes { get; init; } = [];
+
     public bool Durable { get; init; }
 
     public bool AutoDelete { get; init; } = true;
@@ -125,7 +128,7 @@ internal sealed class CommandEndpoint
 ///     keeps its handler. Delivered commands are read from and answered in the MassTransit envelope, so requesters and
 ///     responders of this library and of MassTransit 8.5.12 understand each other (<see cref="MassTransitEnvelopeCodec" />).
 /// </summary>
-internal sealed class CommandConsumerHost : IAsyncDisposable
+internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
 {
     internal static readonly TimeSpan InitialPause = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan MaximumPause = TimeSpan.FromSeconds(60);
@@ -518,6 +521,13 @@ internal sealed class CommandConsumerHost : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    ///     A service provider that is disposed synchronously (test hosts, <c>WebApplicationFactory</c>, legacy shutdown
+    ///     code) throws for a singleton that only implements <see cref="IAsyncDisposable" />. This runs the
+    ///     asynchronous disposal on the thread pool so that it cannot deadlock on a synchronization context.
+    /// </summary>
+    public void Dispose() => Task.Run(async () => await DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
+
     public async ValueTask DisposeAsync()
     {
         if (_disposed)
@@ -678,12 +688,15 @@ internal sealed class CommandConsumerHost : IAsyncDisposable
             var body = args.Body.ToArray();
             var envelope = MassTransitEnvelopeCodec.TryRead(body);
             object? message = null;
-            if (envelope is { Message: { } json } &&
-                envelope.MessageTypes.Contains(MassTransitEnvelopeCodec.Urn(spec.MessageType)))
+            var handledType = envelope == null
+                ? null
+                : new[] { spec.MessageType }.Concat(spec.AdditionalMessageTypes)
+                    .FirstOrDefault(t => envelope.MessageTypes.Contains(MassTransitEnvelopeCodec.Urn(t)));
+            if (envelope is { Message: { } json } && handledType != null)
             {
                 try
                 {
-                    message = MassTransitEnvelopeCodec.Deserialize(json, spec.MessageType);
+                    message = MassTransitEnvelopeCodec.Deserialize(json, handledType);
                 }
                 catch (Exception e) when (e is System.Text.Json.JsonException or NotSupportedException)
                 {
