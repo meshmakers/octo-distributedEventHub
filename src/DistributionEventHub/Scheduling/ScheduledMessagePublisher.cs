@@ -21,6 +21,7 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
     private readonly ILogger<ScheduledMessagePublisher> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _exchanges = new();
+    private readonly ConcurrentDictionary<string, byte> _boundQueues = new();
     private IConnection? _connection;
     private IChannel? _channel;
     private bool _disposed;
@@ -31,9 +32,13 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
         _logger = logger;
     }
 
-    /// <summary>Publishes <paramref name="body" /> to the durable fanout exchange <paramref name="exchange" />.</summary>
+    /// <summary>
+    ///     Publishes <paramref name="body" /> to the durable fanout exchange <paramref name="exchange" />. With a
+    ///     <paramref name="queue" /> the queue and its binding to the exchange are declared first, so a message that is
+    ///     sent before any consumer exists waits in the queue (what MassTransit's <c>queue:</c> address did).
+    /// </summary>
     internal async Task PublishAsync(string exchange, byte[] body, BasicProperties properties,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? queue = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -41,6 +46,11 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             var channel = await EnsureChannelAsync(cancellationToken).ConfigureAwait(false);
             await EnsureExchangeAsync(exchange, cancellationToken).ConfigureAwait(false);
+            if (queue != null)
+            {
+                await EnsureQueueBoundAsync(queue, exchange, cancellationToken).ConfigureAwait(false);
+            }
+
             await channel.BasicPublishAsync(exchange, string.Empty, false, properties, body, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -68,6 +78,7 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
         }
 
         var exchange = ExchangeOf(destination);
+        var queue = QueueOf(destination);
         var messageId = !string.IsNullOrEmpty(data.MessageId) ? data.MessageId : Guid.NewGuid().ToString();
         var body = Encoding.UTF8.GetBytes(Rewrite(data, destination, messageId));
         var properties = new BasicProperties
@@ -89,7 +100,7 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
             properties.Expiration = ((long)Math.Max(1, ttl.TotalMilliseconds)).ToString();
         }
 
-        await PublishAsync(exchange, body, properties, cancellationToken).ConfigureAwait(false);
+        await PublishAsync(exchange, body, properties, cancellationToken, queue).ConfigureAwait(false);
     }
 
     /// <summary>The stored envelope with the fields of this send: message id, destination and sent time.</summary>
@@ -125,6 +136,87 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
         }
 
         return MassTransitEnvelopeCodec.ExchangeNameOf(withoutQuery);
+    }
+
+    /// <summary>
+    ///     The queue an address asks to exist: <c>queue:name</c>, or <c>exchange:name?bind=true&amp;queue=q</c> (MassTransit
+    ///     declares the queue and binds it to the exchange before it sends). <c>null</c> for an address that only names an
+    ///     exchange.
+    /// </summary>
+    internal static string? QueueOf(string address)
+    {
+        var parts = address.Split('?', 2);
+        if (parts[0].StartsWith("queue:", StringComparison.OrdinalIgnoreCase))
+        {
+            return Uri.UnescapeDataString(parts[0][(parts[0].IndexOf(':') + 1)..]);
+        }
+
+        if (parts.Length != 2)
+        {
+            return null;
+        }
+
+        string? queue = null;
+        var bind = false;
+        foreach (var pair in parts[1].Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var keyValue = pair.Split('=', 2);
+            var value = keyValue.Length == 2 ? Uri.UnescapeDataString(keyValue[1]) : string.Empty;
+            if (keyValue[0].Equals("bind", StringComparison.OrdinalIgnoreCase))
+            {
+                bind = value.Equals("true", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (keyValue[0].Equals("queue", StringComparison.OrdinalIgnoreCase))
+            {
+                queue = value;
+            }
+        }
+
+        return bind && !string.IsNullOrWhiteSpace(queue) ? queue : null;
+    }
+
+    // A queue that exists keeps the flags it was declared with (declaring it again with other flags closes the channel);
+    // only a missing one is declared, durable like the queue MassTransit declared for a queue: address. A queue that an
+    // exclusive consumer of another connection holds answers 405: it is theirs, nothing is declared or bound here.
+    private async Task EnsureQueueBoundAsync(string queue, string exchange, CancellationToken cancellationToken)
+    {
+        var key = queue + "\n" + exchange;
+        if (_boundQueues.ContainsKey(key))
+        {
+            return;
+        }
+
+        var exists = true;
+        try
+        {
+            await using var probe = await _connection!.CreateChannelAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            await probe.QueueDeclarePassiveAsync(queue, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationInterruptedException e)
+        {
+            exists = e.ShutdownReason?.ReplyCode == 405;
+        }
+
+        await using var channel = await _connection!.CreateChannelAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        if (!exists)
+        {
+            await channel.QueueDeclareAsync(queue, true, false, false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        try
+        {
+            await channel.QueueBindAsync(queue, exchange, string.Empty, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationInterruptedException e) when (e.ShutdownReason?.ReplyCode == 405)
+        {
+            _logger.LogDebug("Queue '{Queue}' is held by an exclusive consumer; its binding is not changed", queue);
+        }
+
+        _boundQueues[key] = 0;
     }
 
     private async Task EnsureExchangeAsync(string exchange, CancellationToken cancellationToken)
@@ -168,6 +260,7 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
             _channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
             _connection = connection;
             _exchanges.Clear();
+            _boundQueues.Clear();
             return _channel;
         }
         catch
