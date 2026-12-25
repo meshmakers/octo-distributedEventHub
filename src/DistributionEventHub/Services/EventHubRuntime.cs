@@ -19,39 +19,75 @@ internal interface IEventHubLifecycleHook
 /// <summary>
 ///     Starts and stops the parts of the event hub in one order: the event host, the schedulers (they register their
 ///     endpoints on the command host), the command host, then the lifecycle hooks; a stop runs the other way round.
-///     One instance per container, so that the hosted service of the automatic start and an explicit
-///     <see cref="IEventHubControl.StartAsync" /> of the service cannot start anything twice.
+///     The automatic start of the service host (<see cref="StartEventsAsync" />) starts the event host only, as the
+///     automatic start of the bus did; command consumers, schedulers and lifecycle hooks start with
+///     <see cref="IEventHubControl.StartAsync" /> (<see cref="StartAsync" />), after the service's own initialisation
+///     (AB#11755). One instance per container, so that neither can start anything twice.
 /// </summary>
 internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHost commands,
     IEnumerable<ISchedulerHost> schedulers, IEnumerable<IEventHubLifecycleHook> hooks)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private bool _started;
+    private bool _eventsStarted;
+    private bool _commandsStarted;
+    private string? _startFailure;
 
-    /// <summary>True between a start and the next stop.</summary>
-    public bool IsStarted => Volatile.Read(ref _started);
+    /// <summary>True between a start of the event host and the next stop.</summary>
+    public bool IsStarted => Volatile.Read(ref _eventsStarted);
 
+    /// <summary>True between <see cref="StartAsync" /> and the next stop: command consumers, schedulers and hooks run.</summary>
+    public bool CommandsStarted => Volatile.Read(ref _commandsStarted);
+
+    /// <summary>The message of the last <see cref="StartAsync" /> that failed; <c>null</c> after a start that succeeded.</summary>
+    public string? StartFailure => Volatile.Read(ref _startFailure);
+
+    /// <summary>The automatic start of the service host: the event host only.</summary>
+    public async Task StartEventsAsync(CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await StartEventsLockedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>The start of <see cref="IEventHubControl.StartAsync" />: everything, once.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_started)
+            await StartEventsLockedAsync(cancellationToken).ConfigureAwait(false);
+            if (_commandsStarted)
             {
                 return;
             }
 
-            await events.StartAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var scheduler in schedulers)
+            try
             {
-                await scheduler.StartAsync(cancellationToken).ConfigureAwait(false);
-            }
+                foreach (var scheduler in schedulers)
+                {
+                    await scheduler.StartAsync(cancellationToken).ConfigureAwait(false);
+                }
 
-            await commands.StartAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _started, true);
-            foreach (var hook in hooks)
+                await commands.StartAsync(cancellationToken).ConfigureAwait(false);
+                Volatile.Write(ref _commandsStarted, true);
+                foreach (var hook in hooks)
+                {
+                    await hook.OnCommandsStartedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                Volatile.Write(ref _startFailure, null);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
             {
-                await hook.OnCommandsStartedAsync(cancellationToken).ConfigureAwait(false);
+                // Recorded for the health check, so that a start that failed can be told from one that did not happen.
+                Volatile.Write(ref _startFailure, e.GetType().Name + ": " + e.Message);
+                throw;
             }
         }
         finally
@@ -60,33 +96,62 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
         }
     }
 
+    private async Task StartEventsLockedAsync(CancellationToken cancellationToken)
+    {
+        if (_eventsStarted)
+        {
+            return;
+        }
+
+        try
+        {
+            await events.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Volatile.Write(ref _startFailure, e.GetType().Name + ": " + e.Message);
+            throw;
+        }
+
+        Volatile.Write(ref _eventsStarted, true);
+    }
+
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Volatile.Write(ref _started, false);
+            var commandsStarted = _commandsStarted;
+            Volatile.Write(ref _eventsStarted, false);
+            Volatile.Write(ref _commandsStarted, false);
+            Volatile.Write(ref _startFailure, null);
             List<Exception>? failures = null;
-            foreach (var hook in hooks)
+            if (commandsStarted)
             {
-                try
+                foreach (var hook in hooks)
                 {
-                    await hook.OnCommandsStoppingAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception e) when (e is not OperationCanceledException)
-                {
-                    (failures ??= []).Add(e);
+                    try
+                    {
+                        await hook.OnCommandsStoppingAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        (failures ??= []).Add(e);
+                    }
                 }
             }
 
             try
             {
-                foreach (var scheduler in schedulers)
+                if (commandsStarted)
                 {
-                    await scheduler.StopAsync(cancellationToken).ConfigureAwait(false);
-                }
+                    foreach (var scheduler in schedulers)
+                    {
+                        await scheduler.StopAsync(cancellationToken).ConfigureAwait(false);
+                    }
 
-                await commands.StopAsync(cancellationToken).ConfigureAwait(false);
+                    await commands.StopAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
             finally
             {

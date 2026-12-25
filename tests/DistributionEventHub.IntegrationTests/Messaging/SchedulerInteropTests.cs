@@ -250,7 +250,7 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
             }
 
             return values.Count >= count;
-        });
+        }, $"{count} scheduled message(s) at the probe queue");
         return values;
     }
 
@@ -266,17 +266,19 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
             "a cancelled recurring schedule must not fire again");
     }
 
-    private async Task WaitUntilAsync(Func<bool> condition) =>
-        await WaitUntilAsync(() => Task.FromResult(condition()));
+    private async Task WaitUntilAsync(Func<bool> condition,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(condition))] string? what = null) =>
+        await WaitUntilAsync(() => Task.FromResult(condition()), what);
 
-    private async Task WaitUntilAsync(Func<Task<bool>> condition)
+    private async Task WaitUntilAsync(Func<Task<bool>> condition,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(condition))] string? what = null)
     {
         var deadline = DateTime.UtcNow + Timeout;
         while (!await condition())
         {
             if (DateTime.UtcNow > deadline)
             {
-                throw new TimeoutException("Condition not met within " + Timeout + OldOutput());
+                throw new TimeoutException($"Condition not met within {Timeout}: {what}" + OldOutput());
             }
 
             await Task.Delay(250, Ct);

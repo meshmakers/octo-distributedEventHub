@@ -27,10 +27,13 @@ internal sealed class WolverineMessagingHealthCheck(WolverineMessagingHost host)
     }
 }
 
-/// <summary>Starts the event hub with the service host (the automatic start).</summary>
+/// <summary>
+///     Starts the event host with the service host (the automatic start); command consumers, schedulers and lifecycle
+///     hooks start with <c>IEventHubControl.StartAsync</c>, as before (AB#11755).
+/// </summary>
 internal sealed class EventHubHostedService(EventHubRuntime runtime) : IHostedService
 {
-    public Task StartAsync(CancellationToken cancellationToken) => runtime.StartAsync(cancellationToken);
+    public Task StartAsync(CancellationToken cancellationToken) => runtime.StartEventsAsync(cancellationToken);
 
     public Task StopAsync(CancellationToken cancellationToken) => runtime.StopAsync(cancellationToken);
 }

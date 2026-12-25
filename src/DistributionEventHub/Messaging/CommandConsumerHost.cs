@@ -183,6 +183,18 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>True between <see cref="StartAsync" /> and the next <see cref="StopAsync" />.</summary>
+    internal bool IsStarted
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _started;
+            }
+        }
+    }
+
     /// <summary>The endpoints registered now (the specs a test or a diagnosis reads).</summary>
     internal IReadOnlyList<CommandEndpoint> Endpoints
     {

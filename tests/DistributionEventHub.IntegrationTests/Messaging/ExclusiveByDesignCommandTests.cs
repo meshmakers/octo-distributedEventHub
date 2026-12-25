@@ -158,6 +158,35 @@ public class ExclusiveByDesignCommandTests(RabbitMqFixture rabbitMq) : IAsyncLif
         DeprecationWarnings.Should().BeEmpty();
     }
 
+    /// <summary>
+    ///     A message that is published, not sent to the command address (the notifications of the mesh adapter), reaches
+    ///     an exclusive-by-design queue through the message-type binding, as with the default consume topology of
+    ///     MassTransit.
+    /// </summary>
+    [Fact]
+    public async Task RegisterCommandConsumer_ExclusiveByDesign_ReceivesWhatIsPublishedByMessageType()
+    {
+        var owner = await StartAsync("Owner", _ => { });
+        var publisher = await StartClassicSenderAsync();
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var handle = owner.GetRequiredService<IEventHubControl>().RegisterCommandConsumer<MigrationRequest>(
+            CommandName,
+            (message, _) =>
+            {
+                received.TrySetResult(message.Id);
+                return Task.CompletedTask;
+            },
+            CommandConsumerOptions.ExclusiveByDesign(Reason));
+        await handle.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+
+        await publisher.GetRequiredService<IDistributionEventHubService>()
+            .PublishAsync(new MigrationRequest { Id = "published" }, TestContext.Current.CancellationToken);
+
+        (await received.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken))
+            .Should().Be("published");
+    }
+
     [Fact]
     public async Task RegisterCommandConsumer_WithoutDeclaration_StillLogsTheDeprecationWarning()
     {

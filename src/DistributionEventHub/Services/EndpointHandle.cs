@@ -36,6 +36,9 @@ public class EndpointHandle : IAsyncDisposable
         _companion = companion;
     }
 
+    /// <summary>The name of the queue the endpoint receives from (with the instance prefix); <c>null</c> for a test double.</summary>
+    public virtual string? QueueName => _registration?.Spec.QueueName ?? _commandEndpoint?.Name;
+
     /// <summary>
     ///     Completes when the endpoint has started and its queue, exchange and bindings exist on the broker,
     ///     i.e. when messages sent to it are routable. Await it before announcing the endpoint to other services.

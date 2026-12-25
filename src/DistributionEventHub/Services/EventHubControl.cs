@@ -157,11 +157,13 @@ internal class EventHubControl(EventHubRuntime runtime, IEventMessaging events, 
         if (options.IsExclusiveByDesign)
         {
             // Exclusive by design (AB#8363): the classic exclusive topology, declared with a reason, so no deprecation
-            // warning. Consumer-side settings of the options apply; they do not change the queue.
+            // warning. Consumer-side settings of the options apply; they do not change the queue. The message-type
+            // exchange stays bound (the default consume topology of MassTransit): messages that are published, not sent
+            // to the command address, reach the queue only through it.
             logger.LogDebug("Command consumer '{Command}' is exclusive by design: {Reason}", prefixedCommandName,
                 options.ExclusiveByDesignReason);
             return new EndpointHandle(commands, commands.Register(CommandEndpointSpecs.Classic(prefixedCommandName,
-                typeof(TMessage), serviceAddress.InstancePrefix, messageTopology: false, options, endpointHandler)),
+                typeof(TMessage), serviceAddress.InstancePrefix, messageTopology: true, options, endpointHandler)),
                 null);
         }
 
