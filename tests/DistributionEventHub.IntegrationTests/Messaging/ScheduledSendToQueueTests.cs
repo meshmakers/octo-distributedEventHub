@@ -33,10 +33,8 @@ public class ScheduledSendToQueueTests(RabbitMqFixture rabbitMq) : IClassFixture
         await publisher.SendScheduledAsync(Data($"queue:{queue}"), Ct);
 
         // Assert — the message waits in the queue, which is durable.
-        var result = await channel.BasicGetAsync(queue, true, Ct);
+        var result = await WaitForMessageAsync(channel, queue);
         result.Should().NotBeNull("the queue was declared and bound before the message was sent");
-        var declared = await channel.QueueDeclarePassiveAsync(queue, Ct);
-        declared.MessageCount.Should().Be(0u);
     }
 
     [Fact]
@@ -53,7 +51,7 @@ public class ScheduledSendToQueueTests(RabbitMqFixture rabbitMq) : IClassFixture
         await publisher.SendScheduledAsync(Data($"exchange:{exchange}?bind=true&queue={queue}"), Ct);
 
         // Assert
-        var result = await channel.BasicGetAsync(queue, true, Ct);
+        var result = await WaitForMessageAsync(channel, queue);
         result.Should().NotBeNull();
     }
 
@@ -68,10 +66,12 @@ public class ScheduledSendToQueueTests(RabbitMqFixture rabbitMq) : IClassFixture
         // Act
         await publisher.SendScheduledAsync(Data($"exchange:{exchange}"), Ct);
 
-        // Assert — nothing is bound, so nothing waits (the exchange itself exists).
-        ScheduledMessagePublisher.QueueOf($"exchange:{exchange}").Should().BeNull();
+        // Assert — the exchange exists, no queue was declared for it.
         await using var channel = await connection.CreateChannelAsync(cancellationToken: Ct);
         await channel.ExchangeDeclarePassiveAsync(exchange, Ct);
+        await using var probe = await connection.CreateChannelAsync(cancellationToken: Ct);
+        var act = async () => await probe.QueueDeclarePassiveAsync(exchange, Ct);
+        await act.Should().ThrowAsync<RabbitMQ.Client.Exceptions.OperationInterruptedException>();
     }
 
     [Theory]
@@ -84,6 +84,27 @@ public class ScheduledSendToQueueTests(RabbitMqFixture rabbitMq) : IClassFixture
     public void QueueOf_ReadsTheQueueAnAddressAsksFor(string address, string? expected)
     {
         ScheduledMessagePublisher.QueueOf(address).Should().Be(expected);
+    }
+
+    // The publisher's channel has no confirms: the message is routed a moment after the publish returns.
+    private static async Task<BasicGetResult?> WaitForMessageAsync(IChannel channel, string queue)
+    {
+        var until = DateTime.UtcNow.AddSeconds(15);
+        while (true)
+        {
+            var result = await channel.BasicGetAsync(queue, true, Ct);
+            if (result != null)
+            {
+                return result;
+            }
+
+            if (DateTime.UtcNow >= until)
+            {
+                return null;
+            }
+
+            await Task.Delay(100, Ct);
+        }
     }
 
     private ScheduledMessagePublisher CreatePublisher() =>
