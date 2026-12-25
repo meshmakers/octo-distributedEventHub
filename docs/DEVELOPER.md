@@ -553,8 +553,8 @@ number of shared consumers changes at the same time — which is what a Kubernet
 pod becomes ready, then a migrated pod is terminated). `LegacyProbeInterval` scales both values.
 
 **One bridge per migrated command.** A service may migrate several commands (bot-services migrates six). Each migrated
-command gets its own bridge; for the DI registrations they are all started and stopped by one bus observer
-(`LegacyCommandBridgeObserver`), because MassTransit's `AddBusObserver` keeps only one registration per observer type. Up to
+command gets its own bridge; for the DI registrations they are all started and stopped by one lifecycle hook
+(`LegacyCommandBridgeHook`, `IEventHubLifecycleHook`: after the command host started, before it stops). Up to
 event hub 3.5.64 each migrated command registered its own observer of the same type, so only the **first** migrated command
 of a process served classic senders and the others timed out. Use a release with the fix before migrating more
 than one command per service; `LegacyCommandMigrationTests.SeveralMigratedCommandsInOneProcess_EachServesClassicSenders_EachProcessedOnce_ExclusiveByDesignUnaffected`
@@ -899,27 +899,19 @@ public async Task<GetUserResponse?> GetUserSafe(string userId)
 
 ## Recovery after a broker outage
 
-MassTransit retries an **unreachable** broker for ever. When the broker is reachable but **refuses the login**
-(`ACCESS_REFUSED`), MassTransit 8.5.x ends the receive loop of the endpoint for good and logs
-`ReceiveTransport Cannot Retry`. A failing broker refuses valid logins too, for example when its user store is broken.
+Since AB#11755 the event host (Wolverine) and the command host (own AMQP code) supervise their endpoints themselves; there is
+no MassTransit bus and no `EndpointRecoverySupervisor` any more. A failing broker may be unreachable or refuse valid
+logins (`ACCESS_REFUSED`, for example when its user store is broken); both hosts retry for ever and never restart the
+process:
 
-`EndpointRecoverySupervisor` restarts such endpoints inside the process. It is always on and needs no code or
-configuration in the consuming service:
-
-- It covers the endpoints configured at start, the ones registered later through `IEventHubControl` and the reply
-  endpoint of the command clients. The endpoints keep their consumers.
-- While endpoints are given up it checks the login with **one** connection per round, whatever the number of endpoints.
-  The pause grows from 5 to 60 seconds (shortened by up to a quarter at random); there is no last attempt. Only when the
-  login works are the endpoints stopped and started. Wrong credentials therefore cost about one login per minute.
-- It starts nothing once the bus stops or the `EndpointHandle` of the endpoint is disposed.
-- It supervises a **started** bus. When `IEventHubControl.StartAsync` itself fails, the caller gets the exception and owns
-  the next attempt. MassTransit skips faulted endpoints in that next start, so `StartAsync` can succeed while the login
-  is still refused; the supervisor restarts them once it works. The same holds for a bus stopped and started during the
-  outage, also when the broker was only unreachable.
-- When a restarted endpoint waits for something else, such as an exclusive queue another replica holds, MassTransit
-  retries it as usual and it does not count as faulted any more. `EndpointHandle.WaitUntilReadyAsync` also still throws when the first login of a new endpoint is
-  refused; the endpoint recovers later if the handle is kept.
-- It never restarts the process.
+- Each host logs in with **one** connection per round, whatever the number of its endpoints. The pause grows from 5 to
+  60 seconds (shortened by up to a quarter at random); there is no last attempt. Wrong credentials therefore cost about
+  one login per minute and host.
+- The endpoints keep their consumers; endpoints registered later through `IEventHubControl` and the reply endpoint of
+  the command clients are covered.
+- Nothing is started once the hub stops or the `EndpointHandle` of the endpoint is disposed.
+- `IEventHubControl.StartAsync` throws when the first login of a new endpoint is refused; the endpoint recovers later if
+  the handle is kept.
 
 Messages: a durable queue keeps what was sent during the outage. Commands to a temporary (exclusive) queue fail or time
 out for their sender, and broadcasts sent during the outage are lost, as with every lost connection.
@@ -928,16 +920,21 @@ out for their sender, and broadcasts sent during the outage are lost, as with ev
 |---|---|
 | Log, Error, once per outage and endpoint | `Receive endpoint faulted: {EndpointName} ({Reason})` |
 | Log, Information | `Receive endpoint recovered: {EndpointName} after {Duration}` |
-| Log, Information | `Receive endpoint is retried by MassTransit again: {EndpointName} ({Reason})` |
-| Log, Warning, once per round | `Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}` |
+| Log, Warning, once per round and host | `Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}` |
 | Meter | `Meshmakers.Octo.DistributionEventHub`; exported only if the process adds it to its meter provider |
-| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery or when MassTransit retries again |
+| Gauge | `octo.eventhub.endpoint.faulted`: faulted endpoints now, back to 0 after the recovery |
 | Counters | `octo.eventhub.endpoint.faults`, `octo.eventhub.endpoint.recoveries` |
 | Health check | `EventHubEndpoints`: Degraded, names the faulted endpoints; tag `eventhub`, not `ready` |
+| Health check | `masstransit-bus`: Unhealthy when an endpoint of the event host or command host does not consume, `data.Endpoints` = address -> `{ Status, Description }`; tag `masstransit`, plus `ready` only with `AutomaticallyStartBusDuringStartup` |
 
-The metrics have the label `endpoint`: the queue name without its random part (`*`), and `bus` for the reply endpoint.
-Alerts match the log texts and metric names: do not change them without the alerts. The health check stays Degraded and
-without the `ready` tag on purpose: a broker outage must not take a service out of the load balancer or restart it.
+The metrics have the label `endpoint`: the queue name without its random part, and `bus` for the reply endpoint.
+Alerts match the log texts and metric names: do not change them without the alerts. `EventHubEndpoints` stays Degraded
+and without the `ready` tag on purpose: a broker outage must not take a service out of the load balancer or restart it.
+
+**The name `masstransit-bus` is kept for compatibility.** Refinery Studio finds the check by that title and reads
+`data.Endpoints` (`service-health-detail.component.ts`); `EventHubBusHealthCheckTests` pins name, tags and data shape.
+A hub that is not started reports Unhealthy with `data.Started = false` and an empty `Endpoints` (consumers such as the
+adapter's `MessageEndpointMonitor` do not judge it as an outage).
 
 ### Command endpoints (command consumer host)
 

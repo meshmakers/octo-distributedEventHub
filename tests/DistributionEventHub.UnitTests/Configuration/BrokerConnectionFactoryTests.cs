@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Microsoft.Extensions.Options;

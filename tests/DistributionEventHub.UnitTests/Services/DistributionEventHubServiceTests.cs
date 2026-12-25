@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Moq;

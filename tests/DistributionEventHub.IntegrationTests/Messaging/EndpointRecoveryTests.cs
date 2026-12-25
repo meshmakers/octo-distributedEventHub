@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
@@ -16,9 +15,9 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Messaging
 
 /// <summary>
 ///     Receive endpoints after a broker outage: the command endpoints (own connection of the command consumer host), the
-///     event endpoints (event host) and the idle endpoint of the MassTransit bus. A broker that is reachable but refuses
-///     the login ends the receive loop of an endpoint of the bus for good and is a fault of the others; a broker that is
-///     only unreachable is retried for ever. After every recovery each queue has exactly one consumer.
+///     event endpoints (event host). A broker that is reachable but refuses the login is a fault of every endpoint, one
+///     Error each; a broker that is only unreachable is retried for ever without a fault. After every recovery each
+///     queue has exactly one consumer.
 /// </summary>
 [Trait("Category", "Integration")]
 public class EndpointRecoveryTests : IAsyncLifetime
@@ -33,7 +32,6 @@ public class EndpointRecoveryTests : IAsyncLifetime
     private readonly RecoveryLedger _received = new();
     private readonly RecoveryLog _victimLog = new();
     private readonly RecoveryLog _peerLog = new();
-    private readonly GaveUpObserver _gaveUp = new();
     private ThrowawayRabbitMq _broker = null!;
     private ServiceProvider _victim = null!;
     private ServiceProvider _peer = null!;
@@ -48,7 +46,6 @@ public class EndpointRecoveryTests : IAsyncLifetime
         _victim = await StartAsync("Victim", ThrowawayRabbitMq.VictimUser, ThrowawayRabbitMq.VictimPassword,
             _victimLog, c => c.AddBroadcastEventConsumer<RecoveryBroadcastConsumer, RecoveryBroadcast>());
 
-        _victim.GetRequiredService<IBusControl>().ConnectReceiveEndpointObserver(_gaveUp);
         var control = _victim.GetRequiredService<IEventHubControl>();
         _ticks = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
         {
@@ -89,7 +86,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await _broker.DisposeAsync();
     }
 
-    /// <summary>The broker is reachable but refuses the login: MassTransit gives up, the library has to recover.</summary>
+    /// <summary>The broker is reachable but refuses the login: every endpoint faults, the library has to recover.</summary>
     [Fact]
     public async Task RefusedLogin_EveryEndpointReceivesAgainInTheSameProcess()
     {
@@ -105,8 +102,8 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await SendTickAsync("queued");
         var queuesAfterSend = await _broker.ListQueuesAsync();
         await TestHelpers.WaitForCondition(() => _victimLog.Count("Broker login still fails") >= 2, Patience);
-        // Per supervisor: the event host and the command host count their own failed logins; the bus supervisor is
-        // everything else the broker refused. Each keeps the bound of 3 the single bus had before the migration.
+        // Per supervisor: the event host and the command host count their own failed logins; each keeps the bound of 3
+        // the single bus had before the migration.
         var brokerRefused = await _broker.CountRefusedLoginsAsync() - refusedBefore;
         var hostRefused = host.RefusedLogins - hostRefusedBefore;
         var commandsFailed = commands.FailedConnects - commandsFailedBefore;
@@ -114,10 +111,10 @@ public class EndpointRecoveryTests : IAsyncLifetime
             "the event host costs one login per round, whatever the number of endpoints");
         commandsFailed.Should().BeLessThanOrEqualTo(3,
             "the command host costs one login per round, whatever the number of endpoints");
-        (brokerRefused - hostRefused - commandsFailed).Should().BeLessThanOrEqualTo(3,
-            "the bus supervisor costs one login per round, whatever the number of endpoints (broker total " +
-            brokerRefused + ", event host " + hostRefused + ", command host " + commandsFailed + ")");
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
+        brokerRefused.Should().BeLessThanOrEqualTo(hostRefused + commandsFailed + 1,
+            "nothing but the two hosts logs in (broker total " + brokerRefused + ", event host " + hostRefused +
+            ", command host " + commandsFailed + ")");
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 3, Patience);
         var faulted = await CheckVictimHealthAsync();
         faulted.Status.Should().Be(HealthStatus.Degraded);
         faulted.Description.Should().Contain(TickQueue).And.Contain(VictimCommand,
@@ -127,8 +124,8 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         await AssertOneConsumerPerQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
-        _victimLog.Count("Receive endpoint faulted: ").Should().Be(4, "one Error per endpoint and outage");
-        _victimLog.Count("Receive endpoint recovered: ").Should().Be(4);
+        _victimLog.Count("Receive endpoint faulted: ").Should().Be(3, "one Error per endpoint and outage");
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(3);
         (await CheckVictimHealthAsync()).Status.Should().Be(HealthStatus.Healthy);
         _received.Count("tick", "queued").Should().Be(1,
             "a tick sent during the outage waits in the durable queue. Queues after the send: " + queuesAfterSend +
@@ -144,7 +141,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
     {
         await _broker.RefuseVictimLoginsAsync();
         await WaitUntilEveryEndpointGaveUpAsync();
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 3, Patience);
         await _ticks.DisposeAsync();
         await SendTickAsync("removed");
         await _broker.AcceptVictimLoginsAsync();
@@ -152,7 +149,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await WaitUntilAllEndpointsAsync(healthy: true, _victim, _peer);
         (await RequestAsync(_peer, VictimCommand, "after")).Id.Should().Be("after");
         (await RequestAsync(_victim, PeerCommand, "first")).Id.Should().Be("first");
-        _victimLog.Count("Receive endpoint recovered: ").Should().Be(3);
+        _victimLog.Count("Receive endpoint recovered: ").Should().Be(2);
         _received.Count("tick", "removed").Should().Be(0);
 
         // The message is still in the durable queue: a new registration under the same name gets it, so nobody else did.
@@ -180,7 +177,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         (await RequestAsync(_peer, removedCommand, "before")).Id.Should().Be("before");
 
         await _broker.RefuseVictimLoginsAsync();
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 5, Patience);
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
         await removed.DisposeAsync();
         await _broker.AcceptVictimLoginsAsync();
 
@@ -203,23 +200,11 @@ public class EndpointRecoveryTests : IAsyncLifetime
         await AssertEverythingArrivesOnceAsync("before");
         await _broker.RefuseVictimLoginsAsync();
         await WaitUntilEveryEndpointGaveUpAsync();
-        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 4, Patience);
+        await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= 3, Patience);
 
         var control = _victim.GetRequiredService<IEventHubControl>();
         await control.StopAsync(TestContext.Current.CancellationToken);
-        try
-        {
-            await control.StartAsync(TestContext.Current.CancellationToken);
-        }
-        catch (Exception e)
-        {
-            throw new InvalidOperationException("Start failed. Gave up before the stop: " +
-                                                string.Join(", ", _gaveUp.Endpoints.Keys) + ". Bus endpoints now: " +
-                                                string.Join(", ", _victim.GetRequiredService<IBusControl>()
-                                                    .CheckHealth().Endpoints.Select(x => $"{x.Key}={x.Value.Status}")) +
-                                                ". Faults: " + string.Join(" | ", _gaveUp.LastFaults) +
-                                                ". Log: " + _victimLog.Tail(30), e);
-        }
+        await control.StartAsync(TestContext.Current.CancellationToken);
 
         await _broker.AcceptVictimLoginsAsync();
 
@@ -295,25 +280,23 @@ public class EndpointRecoveryTests : IAsyncLifetime
         // Healthy means received from now on: at that moment every event queue has its consumer, not none and not a stale one.
         await AssertOneConsumerPerQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
-        _gaveUp.Endpoints.Should().BeEmpty("an unreachable broker is retried for ever");
         _victimLog.Count("Receive endpoint faulted: ").Should().Be(0);
     }
 
     /// <summary>
-    ///     The endpoints of the bus (the command endpoint and the bus endpoint, which a handler keeps alive); broadcast and ticks run on the event host, which reports
-    ///     through its health check and its log. Read from the endpoint events, not from MassTransit's log: its log
-    ///     context belongs to the first bus of the process, which is the peer's.
+    ///     Every endpoint of the victim (broadcast and tick on the event host, the command endpoint) reported its fault:
+    ///     one Error per endpoint and outage in the log of the process.
     /// </summary>
-    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 1)
+    private async Task WaitUntilEveryEndpointGaveUpAsync(int count = 3)
     {
         try
         {
-            await TestHelpers.WaitForCondition(() => _gaveUp.Endpoints.Count >= count, Patience);
+            await TestHelpers.WaitForCondition(() => _victimLog.Count("Receive endpoint faulted: ") >= count, Patience);
         }
         catch (TimeoutException e)
         {
-            throw new TimeoutException($"Only these endpoints gave up: {string.Join(", ", _gaveUp.Endpoints.Keys)}. " +
-                                       $"Last faults: {string.Join(" | ", _gaveUp.LastFaults)}", e);
+            throw new TimeoutException($"Only {_victimLog.Count("Receive endpoint faulted: ")} of {count} endpoints " +
+                                       $"faulted. Log: {_victimLog.Tail(30)}", e);
         }
     }
 
@@ -342,8 +325,9 @@ public class EndpointRecoveryTests : IAsyncLifetime
         try
         {
             await TestHelpers.WaitForCondition(() => processes.All(process =>
-                process.GetRequiredService<IBusControl>().CheckHealth().Endpoints.Values
-                    .All(e => e.Status == BusHealthStatus.Healthy == healthy) &&
+                process.GetRequiredService<HealthCheckService>()
+                    .CheckHealthAsync(r => r.Name == "masstransit-bus").GetAwaiter().GetResult()
+                    .Status == HealthStatus.Healthy == healthy &&
                 process.GetRequiredService<CommandConsumerHost>().Endpoints
                     .All(e => e.IsConsuming == healthy) &&
                 process.GetRequiredService<HealthCheckService>()
@@ -353,8 +337,9 @@ public class EndpointRecoveryTests : IAsyncLifetime
         catch (TimeoutException e)
         {
             var states = processes.Select(process =>
-                "bus: " + string.Join(", ", process.GetRequiredService<IBusControl>().CheckHealth().Endpoints
-                    .Select(x => $"{x.Key}={x.Value.Status}")) + "; commands: " + string.Join(", ",
+                "bus: " + process.GetRequiredService<HealthCheckService>()
+                    .CheckHealthAsync(r => r.Name == "masstransit-bus").GetAwaiter().GetResult().Status +
+                "; commands: " + string.Join(", ",
                     process.GetRequiredService<CommandConsumerHost>().Endpoints
                         .Select(e => $"{e.Name}={e.IsConsuming}")) + "; events: " + process
                     .GetRequiredService<HealthCheckService>().CheckHealthAsync(r => r.Name == "EventHubEvents")
@@ -449,33 +434,6 @@ public class EndpointRecoveryTests : IAsyncLifetime
         var provider = services.BuildServiceProvider();
         await provider.GetRequiredService<IEventHubControl>().StartAsync(TestContext.Current.CancellationToken);
         return provider;
-    }
-
-    private sealed class GaveUpObserver : IReceiveEndpointObserver
-    {
-        private readonly ConcurrentDictionary<Uri, string> _lastFaults = new();
-
-        public ConcurrentDictionary<Uri, IReceiveEndpoint> Endpoints { get; } = new();
-
-        public IEnumerable<string> LastFaults => _lastFaults.Select(f => $"{f.Key}: {f.Value}");
-
-        public Task Ready(ReceiveEndpointReady ready) => Task.CompletedTask;
-
-        public Task Stopping(ReceiveEndpointStopping stopping) => Task.CompletedTask;
-
-        public Task Completed(ReceiveEndpointCompleted completed) => Task.CompletedTask;
-
-        public Task Faulted(ReceiveEndpointFaulted faulted)
-        {
-            _lastFaults[faulted.InputAddress] =
-                $"{faulted.Exception?.GetType().Name} ({faulted.Exception?.GetBaseException().GetType().Name})";
-            if (faulted.Exception is ConnectionException { IsTransient: false })
-            {
-                Endpoints[faulted.InputAddress] = faulted.ReceiveEndpoint;
-            }
-
-            return Task.CompletedTask;
-        }
     }
 }
 

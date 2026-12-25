@@ -84,63 +84,6 @@ public class RoutedEventWithExplicitQueueTests
     }
 
     /// <summary>
-    /// Verifies that EndpointConvention mapping works correctly with explicit queue names.
-    /// Using bus.Send() should route to the explicit queue.
-    /// </summary>
-    [Fact]
-    public async Task BusSend_WithEndpointConvention_MessageIsReceived()
-    {
-        // Arrange
-        var instancePrefix = $"explicit-queue-test2-{Guid.NewGuid():N}";
-        var receivedMessages = new List<string>();
-
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.Configure<DistributionEventHubOptions>(o =>
-        {
-            o.InstancePrefix = instancePrefix;
-            o.BrokerHost = _rabbitMq.Host;
-            o.BrokerPort = (ushort)_rabbitMq.Port;
-            o.BrokerUser = _rabbitMq.Username;
-            o.BrokerPassword = _rabbitMq.Password;
-        });
-
-        services.AddSingleton(receivedMessages);
-        services.AddDistributionEventHub(config =>
-        {
-            config.UniqueServiceAddress = "ExplicitQueueTestService2";
-            config.AutomaticallyStartBusDuringStartup = false;
-            config.AddRoutedEventConsumer<ExplicitQueueConsumer2, ExplicitQueueMessage2>("my-explicit-queue-2");
-        });
-
-        var serviceProvider = services.BuildServiceProvider();
-        var eventHubControl = serviceProvider.GetRequiredService<IEventHubControl>();
-        await eventHubControl.StartAsync(TestContext.Current.CancellationToken);
-        await Task.Delay(2000, TestContext.Current.CancellationToken);
-
-        try
-        {
-            var bus = serviceProvider.GetRequiredService<IBus>();
-            var message = new ExplicitQueueMessage2 { Id = Guid.NewGuid().ToString() };
-
-            // Act - Use Send which relies on EndpointConvention mapping
-            await bus.Send(message, TestContext.Current.CancellationToken);
-
-            // Assert - Message should be received via EndpointConvention
-            await TestHelpers.WaitForCondition(
-                () => receivedMessages.Contains(message.Id),
-                TimeSpan.FromSeconds(10));
-
-            receivedMessages.Should().Contain(message.Id);
-        }
-        finally
-        {
-            await eventHubControl.StopAsync(TestContext.Current.CancellationToken);
-            await serviceProvider.DisposeAsync();
-        }
-    }
-
-    /// <summary>
     /// Verifies that multiple messages sent to an explicit queue are all received.
     /// </summary>
     [Fact]
@@ -206,7 +149,7 @@ public class RoutedEventWithExplicitQueueTests
     }
 }
 
-// Separate message types for each test to avoid EndpointConvention conflicts
+// Separate message types for each test
 public record ExplicitQueueMessage1 { public string Id { get; init; } = null!; }
 public record ExplicitQueueMessage2 { public string Id { get; init; } = null!; }
 public record ExplicitQueueMessage3 { public string Id { get; init; } = null!; }

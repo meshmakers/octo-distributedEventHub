@@ -149,6 +149,7 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
     private readonly SemaphoreSlim _connectGate = new(1, 1);
     private readonly CancellationTokenSource _stopping = new();
     private readonly object _lock = new();
+    private readonly EndpointRecoveryMetrics _metrics = new();
 
     private IConnection? _connection;
     private int _failedConnects;
@@ -276,6 +277,11 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
         }
 
         await StopEndpointAsync(endpoint, cancellationToken).ConfigureAwait(false);
+        if (endpoint.IsFaulted)
+        {
+            // Removed on purpose: not faulted any more, but not recovered either.
+            _metrics.Removed(endpoint.Name);
+        }
     }
 
     private void Run(CommandEndpoint endpoint)
@@ -319,6 +325,11 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
                 wasDown = false;
                 reported = false;
                 round = 0;
+                if (endpoint.IsFaulted)
+                {
+                    _metrics.Recovered(endpoint.Name);
+                }
+
                 endpoint.MarkConsuming();
                 endpoint.FirstRoundDone();
                 await run.Closed.WaitAsync(token).ConfigureAwait(false);
@@ -340,6 +351,11 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
                 var unreachable = IsBrokerUnreachable(e);
                 if (!unreachable)
                 {
+                    if (!endpoint.IsFaulted)
+                    {
+                        _metrics.Faulted(endpoint.Name);
+                    }
+
                     endpoint.MarkFaulted();
                 }
                 else
@@ -464,6 +480,20 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
                 var failed = Interlocked.Increment(ref _failedConnects);
                 Interlocked.Exchange(ref _nextConnectAt,
                     Environment.TickCount64 + (long)GetPause(failed - 1, 0).TotalMilliseconds / 2);
+                if (failed > 1 && IsLoginRefused(e))
+                {
+                    // Once per round of logins, as the supervisor of the former bus said it. Alerts match the text in
+                    // front of the reason: keep it.
+                    int waiting;
+                    lock (_lock)
+                    {
+                        waiting = _endpoints.Count(endpoint => !endpoint.IsConsuming);
+                    }
+
+                    _logger.LogWarning("Broker login still fails, {EndpointCount} receive endpoints wait for it: {Reason}",
+                        waiting, e.GetBaseException().Message);
+                }
+
                 throw;
             }
         }
@@ -551,6 +581,7 @@ internal sealed class CommandConsumerHost : IDisposable, IAsyncDisposable
 
         await CloseConnectionAsync().ConfigureAwait(false);
         _connectGate.Dispose();
+        _metrics.Dispose();
     }
 
     /// <summary>The consumer of one endpoint on one connection: its channels, its declarations and its deliveries.</summary>

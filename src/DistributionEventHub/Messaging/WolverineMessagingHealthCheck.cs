@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.Hosting;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
@@ -26,10 +27,10 @@ internal sealed class WolverineMessagingHealthCheck(WolverineMessagingHost host)
     }
 }
 
-/// <summary>Starts the event host with the service host (the bus is started at startup).</summary>
-internal sealed class WolverineMessagingHostedService(WolverineMessagingHost host) : IHostedService
+/// <summary>Starts the event hub with the service host (the automatic start).</summary>
+internal sealed class EventHubHostedService(EventHubRuntime runtime) : IHostedService
 {
-    public Task StartAsync(CancellationToken cancellationToken) => host.StartAsync(cancellationToken);
+    public Task StartAsync(CancellationToken cancellationToken) => runtime.StartAsync(cancellationToken);
 
-    public Task StopAsync(CancellationToken cancellationToken) => host.StopAsync(cancellationToken);
+    public Task StopAsync(CancellationToken cancellationToken) => runtime.StopAsync(cancellationToken);
 }

@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Moq;
 using Xunit;
@@ -72,7 +71,7 @@ public class EventHubControlDefaultImplementationTests
         {
             Address = destinationAddress;
             Handler = message => handler((TMessage)(object)message);
-            return new EndpointHandle(Mock.Of<HostReceiveEndpointHandle>());
+            return Mock.Of<EndpointHandle>();
         }
 
         public EndpointHandle RegisterRoutedEventConsumer<TMessage>(Func<TMessage, Task> handler)

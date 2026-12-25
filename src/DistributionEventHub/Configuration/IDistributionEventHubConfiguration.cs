@@ -1,4 +1,3 @@
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 

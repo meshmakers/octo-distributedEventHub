@@ -1,5 +1,3 @@
-using MassTransit;
-using MassTransit.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -20,7 +18,6 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
     WolverineListenerRegistry listenerRegistry, CommandEndpointRegistry commandRegistry)
     : IDistributionEventHubConfiguration
 {
-    private readonly ServiceCollectionBusConfigurator _busConfigurator = new(serviceCollection);
     private readonly List<string> _exclusiveCommandNames = [];
     private readonly List<Func<IServiceProvider, LegacyCommandBridge>> _legacyBridgeFactories = [];
 
@@ -81,10 +78,10 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         var prefixedCommandName = CacheCommon.ApplyInstancePrefix(InstancePrefix, commandName);
         AddClassicExclusiveCommandConsumer<TConsumer, TMessage>(prefixedCommandName, null);
 
-        // Deprecation notice (AB#6909): one observer for all classic registrations, logs once at bus start.
+        // Deprecation notice (AB#6909): one hook for all classic registrations, logs once when the command host started.
         if (_exclusiveCommandNames.Count == 0)
         {
-            serviceCollection.AddBusObserver(sp => new LegacyCommandDeprecationObserver(
+            serviceCollection.AddSingleton<IEventHubLifecycleHook>(sp => new LegacyCommandDeprecationHook(
                 sp.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(DistributionEventHubConfiguration)),
                 _exclusiveCommandNames));
         }
@@ -124,12 +121,11 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
 
         if (options.MigratesLegacyCommand)
         {
-            // AB#8368: MassTransit's AddBusObserver dedupes by implementation type (TryAddEnumerable), so a second
-            // observer of the same type would be dropped silently. One observer owns the bridges of every migrated
-            // command of this configuration; it is registered with the first one and reads the list at bus start.
+            // AB#8368: one hook owns the bridges of every migrated command of this configuration; it is registered
+            // with the first one and reads the list when the command host started.
             if (_legacyBridgeFactories.Count == 0)
             {
-                serviceCollection.AddBusObserver(sp => new LegacyCommandBridgeObserver(
+                serviceCollection.AddSingleton<IEventHubLifecycleHook>(sp => new LegacyCommandBridgeHook(
                     _legacyBridgeFactories.Select(factory => (Func<LegacyCommandBridge>)(() => factory(sp))).ToList()));
             }
 
@@ -172,8 +168,6 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         where TMessage : class
     {
         var prefixedAddress = CacheCommon.ApplyInstancePrefix(InstancePrefix, destinationAddress);
-        // bus.Send(message) without an address goes to this queue.
-        EndpointConvention.Map<TMessage>(new Uri($"queue:{prefixedAddress}"));
         AddEventConsumer<TConsumer, TMessage>(prefixedAddress, durable: true, autoDelete: false, exclusive: false);
     }
 
@@ -224,10 +218,5 @@ internal class DistributionEventHubConfiguration(IServiceCollection serviceColle
         serviceCollection.TryAddTransient<ScheduleJob>();
         serviceCollection.TryAddSingleton<HangfireSchedulerHost>();
         serviceCollection.AddSingleton<ISchedulerHost>(sp => sp.GetRequiredService<HangfireSchedulerHost>());
-    }
-
-    internal void ConfigureMassTransit(Action<IBusRegistrationConfigurator> action)
-    {
-        action.Invoke(_busConfigurator);
     }
 }

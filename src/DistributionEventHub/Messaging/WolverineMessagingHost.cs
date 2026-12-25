@@ -22,7 +22,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 ///     receive endpoints are added and removed at runtime, and the messages keep the MassTransit envelope so that
 ///     instances of earlier versions on the same broker still understand them.
 /// </summary>
-internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable, IDisposable
+internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointStates, IAsyncDisposable, IDisposable
 {
     /// <summary>Pause between two rounds of the supervisor while all is well, and the first one after a failure.</summary>
     internal static readonly TimeSpan InitialPause = TimeSpan.FromSeconds(5);
@@ -78,6 +78,19 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IAsyncDisposable
     }
 
     public bool IsStarted => _running != null;
+
+    /// <summary>The broker problem (unreachable, login refused) that stops the endpoints, or null.</summary>
+    public string? BrokerProblem => _brokerProblem;
+
+    /// <summary>The receive endpoints registered now and whether each of them receives (for the health check).</summary>
+    public IReadOnlyList<(string Name, bool Running)> GetEndpointStates()
+    {
+        lock (_lock)
+        {
+            return _registrations.Where(r => !r.Disposed)
+                .Select(r => (r.Spec.QueueName, r.State == ListenerState.Running)).ToList();
+        }
+    }
 
     /// <summary>Why the events do not flow right now, or null when the broker is reachable and every endpoint receives.</summary>
     public string? Problem

@@ -1,19 +1,14 @@
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Meshmakers.Octo.Common.DistributionEventHub.UnitTests;
 
-internal static class BusObserverDescriptors
+internal static class EventHubDescriptors
 {
-    /// <summary>
-    ///     A registered bus observer other than the endpoint recovery, which every configuration has. Told apart by the type
-    ///     its factory returns, as <c>TryAddEnumerable</c> does.
-    /// </summary>
-    public static bool IsFeatureBusObserver(this ServiceDescriptor descriptor) =>
-        descriptor.ServiceType == typeof(IBusObserver) &&
-        descriptor.ImplementationFactory?.GetType().GenericTypeArguments[1] != typeof(EndpointRecoverySupervisor);
+    /// <summary>A lifecycle hook of the command host (deprecation notice, legacy command bridges).</summary>
+    public static bool IsLifecycleHook(this ServiceDescriptor descriptor) =>
+        descriptor.ServiceType == typeof(IEventHubLifecycleHook);
 
     /// <summary>The command endpoints the DI registrations declared (read by the command consumer host at start).</summary>
     public static IReadOnlyList<CommandEndpointSpec> SpecsOf(IServiceCollection services) =>

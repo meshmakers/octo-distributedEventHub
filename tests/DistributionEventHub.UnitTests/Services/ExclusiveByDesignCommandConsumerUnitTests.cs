@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
@@ -101,23 +100,23 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     }
 
     [Fact]
-    public void AddCommandConsumer_ExclusiveByDesign_RegistersNoDeprecationObserver_KeepsTheClassicQueue()
+    public void AddCommandConsumer_ExclusiveByDesign_RegistersNoDeprecationHook_KeepsTheClassicQueue()
     {
         var services = AddConsumer(CommandConsumerOptions.ExclusiveByDesign(Reason));
 
-        services.Should().NotContain(d => d.IsFeatureBusObserver(),
+        services.Should().NotContain(d => d.IsLifecycleHook(),
             "neither the deprecation notice nor the legacy bridge applies to an exclusive-by-design consumer");
-        var spec = BusObserverDescriptors.SpecsOf(services).Should().ContainSingle().Subject;
+        var spec = EventHubDescriptors.SpecsOf(services).Should().ContainSingle().Subject;
         spec.Exclusive.Should().BeTrue("the classic queue is kept");
         spec.Durable.Should().BeFalse();
     }
 
     [Fact]
-    public void AddCommandConsumer_WithoutDeclaration_StillRegistersTheDeprecationObserver()
+    public void AddCommandConsumer_WithoutDeclaration_StillRegistersTheDeprecationHook()
     {
         var services = AddConsumer(null);
 
-        services.Should().ContainSingle(d => d.IsFeatureBusObserver());
+        services.Should().ContainSingle(d => d.IsLifecycleHook());
     }
 
     [Fact]
@@ -170,15 +169,14 @@ public class ExclusiveByDesignCommandConsumerUnitTests
     private static (IEventHubControl Sut, CommandConsumerHost Host, CapturingLogger<EventHubControl> Logger)
         NewEventHubControl()
     {
-        var bus = new Mock<IBusControl>();
         var host = new CommandConsumerHost(Options.Create(new BrokerTransportOptions()),
             new CommandEndpointRegistry(), Mock.Of<IServiceProvider>(), NullLogger<CommandConsumerHost>.Instance);
         var address = new Mock<IBroadcastServiceAddress>();
         address.SetupGet(a => a.InstancePrefix).Returns("test");
         var logger = new CapturingLogger<EventHubControl>();
-        var sut = new EventHubControl(bus.Object,
-            new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object, address.Object, logger,
-            Options.Create(new BrokerTransportOptions()), NullLoggerFactory.Instance, host, []);
+        var events = new Mock<Meshmakers.Octo.Common.DistributionEventHub.Messaging.IEventMessaging>().Object;
+        var sut = new EventHubControl(new EventHubRuntime(events, host, [], []), events, address.Object, logger,
+            Options.Create(new BrokerTransportOptions()), NullLoggerFactory.Instance, host);
         return (sut, host, logger);
     }
 

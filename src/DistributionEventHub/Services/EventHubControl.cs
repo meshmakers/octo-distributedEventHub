@@ -1,9 +1,6 @@
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
-using MassTransit;
-using MassTransit.RabbitMqTransport;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
-using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -12,52 +9,14 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// <summary>
 ///     Represents the event hub control
 /// </summary>
-internal class EventHubControl(IBusControl busControl, IEventMessaging events, IBroadcastServiceAddress serviceAddress,
+internal class EventHubControl(EventHubRuntime runtime, IEventMessaging events, IBroadcastServiceAddress serviceAddress,
     ILogger<EventHubControl> logger, IOptions<BrokerTransportOptions> transportOptions,
-    ILoggerFactory loggerFactory, CommandConsumerHost commands, IEnumerable<ISchedulerHost> schedulers)
+    ILoggerFactory loggerFactory, CommandConsumerHost commands)
     : IEventHubControl
 {
-    /// <summary>
-    ///     The bus endpoint of MassTransit carries no consumer of its own since the command clients reply on their own
-    ///     exchange (AB#11755). An idle endpoint does not notice a lost connection, so it neither reports a broker
-    ///     outage nor gives up on a refused login before the bus stops: the next start of the bus then fails on it.
-    ///     A handler keeps its consumer, and with it its health and the recovery supervisor's view, like any endpoint.
-    /// </summary>
-    private readonly ConnectHandle _busEndpointKeepAlive =
-        busControl.ConnectHandler<IdleBusEndpointMarker>(_ => Task.CompletedTask);
+    public Task StartAsync(CancellationToken cancellationToken = default) => runtime.StartAsync(cancellationToken);
 
-    private sealed record IdleBusEndpointMarker;
-
-    public async Task StartAsync(CancellationToken cancellationToken = default)
-    {
-        await busControl.StartAsync(cancellationToken).ConfigureAwait(false);
-        await events.StartAsync(cancellationToken).ConfigureAwait(false);
-        // The schedulers register their endpoints on the command host and start their Hangfire server first.
-        foreach (var scheduler in schedulers)
-        {
-            await scheduler.StartAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        await commands.StartAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task StopAsync(CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            foreach (var scheduler in schedulers)
-            {
-                await scheduler.StopAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            await commands.StopAsync(cancellationToken).ConfigureAwait(false);
-            await events.StopAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            await busControl.StopAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
+    public Task StopAsync(CancellationToken cancellationToken = default) => runtime.StopAsync(cancellationToken);
 
     public EndpointHandle RegisterRoutedEventConsumer<TMessage>(string destinationAddress, Func<TMessage, Task> handler)
         where TMessage : class
