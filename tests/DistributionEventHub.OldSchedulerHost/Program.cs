@@ -38,6 +38,9 @@ if (mode == "server")
         }));
 }
 
+// READY must mean "the bus is started and its queues are bound": by default the hosted service returns before the bus is
+// up (MassTransit logs "Bus started" after "Application started"), and a client that publishes in that window loses its message.
+builder.Services.Configure<MassTransitHostOptions>(o => o.WaitUntilStarted = true);
 builder.Services.AddMassTransit(x =>
 {
     x.AddPublishMessageScheduler();
