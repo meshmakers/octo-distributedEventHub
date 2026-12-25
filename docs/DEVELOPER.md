@@ -6,12 +6,16 @@ applies_to: src/**
 
 This documentation describes the implementation and usage of the DistributionEventHub for OctoMesh services.
 
-## Note on MassTransit
+## Note on MassTransit and Wolverine
 
-This project uses **MassTransit v8.x**. MassTransit v9 has been commercialized and requires a paid license.
-
-We are staying on v8 and monitoring the development of **OpenTransit** as a potential open-source alternative:
-- [OpenTransit Documentation](https://opentransitlab.github.io/OpenTransit/docs/documentation.html)
+Since AB#11755 this library does not reference MassTransit any more: MassTransit v9 has been commercialized and requires a
+paid license. Events run on **Wolverine** (RabbitMQ transport), command consumers and clients on **RabbitMQ.Client**
+(`CommandConsumerHost`), the Hangfire scheduler on the command host. The wire format is unchanged: messages are read and
+written in the MassTransit envelope (`MassTransitEnvelopeCodec`) and the exchange, queue and binding names of the
+MassTransit topology are kept, so a process of this release and one of the release before it (MassTransit 8.5.12) exchange
+events, commands and scheduling commands on the same broker. Names that still say MassTransit (the health check
+`masstransit-bus`, the exchanges `{prefix}-MassTransit.Scheduling:*`, the Hangfire job type
+`MassTransit.HangfireIntegration.ScheduleJob`) are wire or compatibility names, not a dependency.
 
 ---
 
@@ -411,13 +415,12 @@ catch (DistributedOperationFailedException) { /* consumer faulted / send failed 
 
 | Entity | Name | Flags | Why |
 |---|---|---|---|
-| Queue | `{prefix}-{commandName}` | durable, auto-delete, **non-exclusive** | MassTransit forces `exclusive` on every non-durable auto-delete queue (`BrokerTopologyBuilder.QueueDeclare`), so a second process would fail with `RESOURCE_LOCKED` and its endpoint would never become ready. Durable + auto-delete is non-exclusive and is still removed when the last consumer leaves (graceful stop, or broker-detected dead connection). |
+| Queue | `{prefix}-{commandName}` | durable, auto-delete, **non-exclusive** | The classic command queues (as MassTransit 8.x declared them) are non-durable auto-delete queues, which RabbitMQ treats as exclusive to one connection here, so a second process would fail with `RESOURCE_LOCKED` and its endpoint would never become ready. Durable + auto-delete is non-exclusive and is still removed when the last consumer leaves (graceful stop, or broker-detected dead connection). |
 | Send exchange | `{prefix}-{commandName}::send` (fanout) | durable, **not** auto-delete | Stable target for senders. The endpoint's own exchange is auto-deleted together with the queue; publishing to a deleted exchange closes the channel (404) and the next send took ~6 s to recover. A `mandatory` send to the stable exchange with no bound queue is returned within milliseconds. |
-| Endpoint exchange | `{prefix}-{commandName}` | durable, auto-delete | MassTransit's per-endpoint exchange; not used by senders. |
+| Endpoint exchange | `{prefix}-{commandName}` | durable, auto-delete | The per-endpoint exchange of the MassTransit topology, kept so that old and new processes bind the same names; not used by senders. |
 
-**`mandatory` and publisher confirms.** MassTransit 8.5.x (checked with 8.5.10) enables RabbitMQ publisher confirmation by default
-(`ConfigurationHostSettings.PublisherConfirmation = true`), which is what surfaces a `basic.return` as an exception.
-No bus configuration change is needed. Measured on a local RabbitMQ container: round trip p50 0.91 ms (non-mandatory)
+**`mandatory` and publisher confirms.** The command client publishes with RabbitMQ publisher confirmation (as MassTransit 8.5.x
+did), which is what surfaces a `basic.return` as an exception. Measured on a local RabbitMQ container: round trip p50 0.91 ms (non-mandatory)
 vs 0.95 ms (mandatory); return without a bound queue 0–2 ms (integration test `CommandSendOptionsTests`).
 
 **Retry.** The bus-level `UseMessageRetry(1s, 5s, 15s)` also wraps dynamically connected endpoints: a handler that
@@ -447,11 +450,11 @@ broker redelivers it with `redelivered = true`).
 **Cancellation.** The options send overload re-throws `OperationCanceledException` only for the caller's token; a
 cancellation from elsewhere (e.g. the bus is stopping) is wrapped in `DistributedOperationFailedException`.
 
-**Logging of mandatory returns.** MassTransit itself logs a broker return as `ERROR SendTransport: S-FAULT …::send`
-(category `MassTransit`). It is an expected outcome for CK methods (no handler); filter or lower that category in the
-host's logging configuration if the noise matters. Callers get `CommandNotRoutableException`.
+**Mandatory returns.** A broker return is an expected outcome for CK methods (no handler): callers get
+`CommandNotRoutableException`, and the hub logs no error of its own for it (MassTransit logged `ERROR SendTransport: S-FAULT
+…::send`; processes of the release before still do, on their side).
 
-**Legacy endpoints are exclusive.** The same MassTransit rule makes the classic `AddCommandConsumer(name)` endpoints
+**Legacy endpoints are exclusive.** The same rule (kept from the MassTransit topology) makes the classic `AddCommandConsumer(name)` endpoints
 (`Temporary = true`) and the legacy dynamic `RegisterCommandConsumer(name, handler)` queues **exclusive** at the broker:
 only one process consumes a given command name at a time; other replicas retry the declaration until the owner's
 connection is gone. This is deprecated (one warning per command name and process); see the next section
@@ -533,9 +536,9 @@ kind of classic probe by state (`LegacyClassicProbe`):
 So a bridge writes at most one error pair when it starts and none in the steady state, independent of the number of
 replicas. The passive declare stays where the classic queue may well exist: during a migration rollout the old replica must
 not receive probe messages. A routed probe reaches a classic consumer only when one appeared while the bridge was bound
-(rollback), once per detection; it is transient, carries `expiration: 0` and a MassTransit envelope of a message type no
+(rollback), once per detection; it is transient, carries `expiration: 0` and a MassTransit-format envelope of a message type no
 consumer handles (`urn:message:Meshmakers.Octo.Common.DistributionEventHub:LegacyCommandBridgeProbe`), so a classic
-MassTransit endpoint skips it rather than faulting, and it does not stay in a queue without a consumer.
+endpoint of the release before (MassTransit) skips it rather than faulting, and it does not stay in a queue without a consumer.
 
 Publishing to the default exchange needs write permission on `amq.default`. The core services' broker user has it; the
 restricted adapter user does not. When the broker refuses the publish (403 ACCESS_REFUSED, one error line) the
@@ -801,7 +804,7 @@ public class ScheduledJobService
 ### Consuming recurring ticks: latest-only consumers
 
 A recurring send is delivered into a **durable** queue. While its consumer is down, the ticks pile up,
-and a plain consumer then handles all of them at once — up to MassTransit's default prefetch
+and a plain consumer then handles all of them at once — up to the default prefetch of the endpoint
 (processor count × 2) in parallel. For periodic work (cron pipeline triggers) a backlog of N ticks is
 worth exactly one run. Register such consumers at runtime with `RoutedEventConsumerOptions.LatestOnly`:
 
@@ -847,15 +850,15 @@ Further notes from the review of that change:
 - A delivery is only skipped while a newer message is still in the queue, and nothing is acknowledged
   before the handler finishes, so a crash never loses the last tick: the unacknowledged delivery is
   requeued and coalesced against whatever is waiting when it is redelivered (at worst one extra run).
-- The count is read through MassTransit's RabbitMQ payloads (`ChannelContext`, `ReceiveSettings`). If a
-  MassTransit upgrade removes them, coalescing silently falls back to handling every message (still one
-  at a time). `RoutedEventLatestOnlyTests` (RabbitMQ Testcontainer) is the guard for such upgrades.
+- The count is read by the event host with a passive declare on its own RabbitMQ channel
+  (`IEventMessaging.GetPendingMessageCountAsync`). If it cannot be read, coalescing falls back to handling every message
+  (still one at a time). `RoutedEventLatestOnlyTests` (RabbitMQ Testcontainer) is the guard.
 - A passive declare of a missing queue closes the channel (404). The queue being consumed always exists,
-  unless it is deleted while the consumer runs — then RabbitMQ cancels the consumer anyway and MassTransit
+  unless it is deleted while the consumer runs — then RabbitMQ cancels the consumer anyway and the event host
   recovers the channel and endpoint.
 
-Note on `SchedulingMissedEventPolicy`: MassTransit.Hangfire 8.5.x registers recurring jobs with only a
-time zone (`RecurringJobOptions { TimeZone }`); the misfire policy is not passed to Hangfire. It would only
+Note on `SchedulingMissedEventPolicy`: the scheduler registers recurring jobs with only a
+time zone (`RecurringJobOptions { TimeZone }`), as MassTransit.Hangfire 8.5.x did; the misfire policy is not passed to Hangfire. It would only
 concern ticks missed while the **scheduler** is down anyway — not ticks buffered while the consumer is down.
 
 ---
@@ -987,9 +990,9 @@ fault goes to the requester and the message to `{queue}_error`; a message of an 
 | `RepositoryAllowInsecureTls` | `bool` | `false` | Allow insecure TLS |
 | `DatabaseAuthenticationSource` | `string` | `admin` | MongoDB auth database |
 
-**Broker credentials.** When `BrokerUser` or `BrokerPassword` is null or whitespace, MassTransit 8.5.x (checked with 8.5.10) does not
-apply it and the RabbitMQ client default stays (`ConnectionFactory.DefaultUser`/`DefaultPass`, both `guest`); user and password
-are decided independently. The connections the library opens itself next to the bus (the legacy command bridge, the Hangfire
+**Broker credentials.** When `BrokerUser` or `BrokerPassword` is null or whitespace, the library does not
+apply it (as MassTransit 8.5.x did) and the RabbitMQ client default stays (`ConnectionFactory.DefaultUser`/`DefaultPass`, both `guest`); user and password
+are decided independently. The connections the library opens itself next to the hosts (the legacy command bridge, the Hangfire
 legacy binding cleanup) are built by `BrokerConnectionFactory` with exactly this rule, so they always connect as the same user
 as the bus. Every new direct `ConnectionFactory` in the library uses `BrokerConnectionFactory.Create`.
 
