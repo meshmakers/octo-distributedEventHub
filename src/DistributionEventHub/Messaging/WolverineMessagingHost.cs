@@ -64,6 +64,13 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private IWolverineRuntime? _runtime;
     private RabbitMqTransport? _transport;
     private CancellationTokenSource? _running;
+
+    /// <summary>
+    ///     Cancelled by <see cref="StopAsync" /> before it waits for the gate: ends a start of the Wolverine host that is
+    ///     still waiting for a broker that cannot be reached (Wolverine retries the broker 20 times, 5 s apart, and
+    ///     ignores the token of its start), so that the stop does not wait behind it. Replaced by a new one after use.
+    /// </summary>
+    private CancellationTokenSource _stopSignal = new();
     private Task _loop = Task.CompletedTask;
     private volatile string? _brokerProblem;
 
@@ -119,6 +126,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             return;
         }
 
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+            Volatile.Read(ref _stopSignal).Token);
+        cancellationToken = linked.Token;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -163,9 +173,21 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 })
                 .Build();
 
+            // Wolverine's own start tries the broker 20 times, 5 s apart, and does not look at the token: the wait for it is
+            // bounded here. A start that is cancelled is abandoned (and logged), its host ends in the background.
+            var start = host.StartAsync(CancellationToken.None);
             try
             {
-                await host.StartAsync(cancellationToken).ConfigureAwait(false);
+                await start.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogWarning(
+                    "The start of the event host was cancelled while it waited for the broker at {Host}:{Port}; abandoning " +
+                    "Wolverine's start of its broker connections (it ends in the background)",
+                    factory.HostName, factory.Port);
+                _ = AbandonStartAsync(host, start);
+                throw;
             }
             catch
             {
@@ -180,6 +202,34 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>Ends a host whose start was abandoned: it is stopped, then disposed, without anyone waiting for it.</summary>
+    private async Task AbandonStartAsync(IHost host, Task start)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await host.StopAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Stopping the abandoned event host failed");
+        }
+
+        try
+        {
+            await start.ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // Nobody waits for it any more; it ends with the retries of its broker start or with its stop.
+            _logger.LogDebug(e, "The abandoned start of the event host ended");
+        }
+        finally
+        {
+            host.Dispose();
         }
     }
 
@@ -228,6 +278,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         IHost? host;
+        // A start that waits for an unreachable broker holds the gate: it ends first (see _stopSignal).
+        await Interlocked.Exchange(ref _stopSignal, new CancellationTokenSource()).CancelAsync().ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

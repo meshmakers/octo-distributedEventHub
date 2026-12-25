@@ -32,6 +32,13 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
     private bool _commandsStarted;
     private string? _startFailure;
 
+    /// <summary>
+    ///     Cancelled by <see cref="StopAsync" /> before it waits for the gate: a start that waits for a broker that cannot
+    ///     be reached holds the gate for as long as the transport retries (Wolverine: 20 tries, 5 s apart), and the stop
+    ///     must not wait behind it (AB#11755). Replaced by a new one for the starts that follow the stop.
+    /// </summary>
+    private CancellationTokenSource _stopSignal = new();
+
     /// <summary>True between a start of the event host and the next stop.</summary>
     public bool IsStarted => Volatile.Read(ref _eventsStarted);
 
@@ -44,6 +51,9 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
     /// <summary>The automatic start of the service host: the event host only.</summary>
     public async Task StartEventsAsync(CancellationToken cancellationToken)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+            Volatile.Read(ref _stopSignal).Token);
+        cancellationToken = linked.Token;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -58,6 +68,9 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
     /// <summary>The start of <see cref="IEventHubControl.StartAsync" />: everything, once.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+            Volatile.Read(ref _stopSignal).Token);
+        cancellationToken = linked.Token;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -118,6 +131,8 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        // A start that is still waiting for the broker ends first (see _stopSignal).
+        await Interlocked.Exchange(ref _stopSignal, new CancellationTokenSource()).CancelAsync().ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
