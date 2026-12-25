@@ -129,7 +129,8 @@ public sealed class MassTransitReplica : IAsyncDisposable
     public IBus Bus => _bus;
 
     public static async Task<MassTransitReplica> StartAsync(RabbitMqFixture mq, string instancePrefix,
-        string serviceName, InteropLedger ledger, FailureScript? failureScript = null, bool consume = true)
+        string serviceName, InteropLedger ledger, FailureScript? failureScript = null, bool consume = true,
+        bool messageRetry = true)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -162,8 +163,12 @@ public sealed class MassTransitReplica : IAsyncDisposable
                     h.Username(mq.Username);
                     h.Password(mq.Password);
                 });
-                cfg.UseMessageRetry(r =>
-                    r.Intervals(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15)));
+                if (messageRetry)
+                {
+                    cfg.UseMessageRetry(r =>
+                        r.Intervals(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15)));
+                }
+
                 cfg.MessageTopology.SetEntityNameFormatter(
                     new PrefixEntityNameFormatter(cfg.MessageTopology.EntityNameFormatter, prefix));
                 cfg.ConfigureEndpoints(context, new DefaultEndpointNameFormatter(prefix, false));
@@ -201,6 +206,53 @@ public sealed class MassTransitReplica : IAsyncDisposable
                 return Task.CompletedTask;
             });
         }));
+    }
+
+
+    /// <summary>
+    ///     A command responder as <c>RegisterCommandConsumer</c> of the earlier versions declared it: the classic exclusive
+    ///     queue (non-durable, auto-delete) or the shared one (durable, auto-delete, bound to the durable
+    ///     <c>::send</c> exchange).
+    /// </summary>
+    public void RespondToCommand<TRequest, TResponse>(string commandName, Func<TRequest, Task<TResponse>> handler,
+        bool shared) where TRequest : class where TResponse : class
+    {
+        var prefixedName = CacheCommon.ApplyInstancePrefix(_prefix, commandName);
+        _handles.Add(_bus.ConnectReceiveEndpoint(prefixedName, e =>
+        {
+            if (e is IRabbitMqReceiveEndpointConfigurator rabbit)
+            {
+                rabbit.AutoDelete = true;
+                rabbit.Durable = shared;
+                if (shared)
+                {
+                    rabbit.Exclusive = false;
+                    e.ConfigureConsumeTopology = false;
+                    rabbit.Bind(CacheCommon.GetSharedCommandSendExchangeName(prefixedName), b =>
+                    {
+                        b.ExchangeType = "fanout";
+                        b.Durable = true;
+                        b.AutoDelete = false;
+                    });
+                }
+            }
+
+            e.Handler<TRequest>(async context => await context.RespondAsync(await handler(context.Message)));
+        }));
+    }
+
+    /// <summary>A request as <c>GetCommandResponseAsync</c> of the earlier versions sent it (MassTransit request client).</summary>
+    public async Task<TResponse> RequestAsync<TRequest, TResponse>(string commandName, TRequest request,
+        TimeSpan timeout, bool shared) where TRequest : class where TResponse : class
+    {
+        var prefixedName = CacheCommon.ApplyInstancePrefix(_prefix, commandName);
+        var uri = shared
+            ? new Uri($"exchange:{CacheCommon.GetSharedCommandSendExchangeName(prefixedName)}" +
+                      "?type=fanout&durable=true&autodelete=false")
+            : new Uri($"exchange:{prefixedName}?temporary=true");
+        var client = _bus.CreateRequestClient<TRequest>(uri, timeout);
+        var response = await client.GetResponse<TResponse>(request, default, timeout);
+        return response.Message;
     }
 
     /// <summary>Publishes as the earlier versions did (<c>PublishAsync</c>): a send to the message type's exchange.</summary>
