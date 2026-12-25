@@ -45,7 +45,10 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
     /// <summary>True between <see cref="StartAsync" /> and the next stop: command consumers, schedulers and hooks run.</summary>
     public bool CommandsStarted => Volatile.Read(ref _commandsStarted);
 
-    /// <summary>The message of the last <see cref="StartAsync" /> that failed; <c>null</c> after a start that succeeded.</summary>
+    /// <summary>
+    ///     The message of the last start that failed; <c>null</c> after a <see cref="StartAsync" /> that succeeded. A stop
+    ///     does not clear it: a failed start stays visible across the stop until a start succeeds (AB#11755).
+    /// </summary>
     public string? StartFailure => Volatile.Read(ref _startFailure);
 
     /// <summary>The automatic start of the service host: the event host only.</summary>
@@ -139,7 +142,6 @@ internal sealed class EventHubRuntime(IEventMessaging events, CommandConsumerHos
             var commandsStarted = _commandsStarted;
             Volatile.Write(ref _eventsStarted, false);
             Volatile.Write(ref _commandsStarted, false);
-            Volatile.Write(ref _startFailure, null);
             List<Exception>? failures = null;
             if (commandsStarted)
             {

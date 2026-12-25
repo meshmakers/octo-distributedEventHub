@@ -111,6 +111,29 @@ public class EventHubRuntimeTests
         result.Data.Should().NotContainKey(EventHubBusHealthCheck.StartFailedKey);
     }
 
+    [Fact]
+    public async Task AFailedStart_StaysVisibleAcrossTheStop_UntilASuccessfulStart()
+    {
+        var f = new Fixture();
+        var fail = true;
+        f.Scheduler.Setup(s => s.StartAsync(It.IsAny<CancellationToken>())).Returns(() =>
+            fail ? Task.FromException(new InvalidOperationException("scheduler storage is down")) : Task.CompletedTask);
+        await ((Func<Task>)(() => f.Runtime.StartAsync(TestContext.Current.CancellationToken)))
+            .Should().ThrowAsync<InvalidOperationException>();
+
+        await f.Runtime.StopAsync(TestContext.Current.CancellationToken);
+
+        f.Runtime.StartFailure.Should().Contain("scheduler storage is down");
+        var afterStop = await f.Check.CheckHealthAsync(f.Context(), TestContext.Current.CancellationToken);
+        afterStop.Status.Should().Be(HealthStatus.Unhealthy);
+        afterStop.Data[EventHubBusHealthCheck.StartFailedKey].Should().Be(true);
+
+        fail = false;
+        await f.Runtime.StartAsync(TestContext.Current.CancellationToken);
+
+        f.Runtime.StartFailure.Should().BeNull();
+    }
+
     private sealed class Fixture
     {
         public Fixture()

@@ -2,6 +2,7 @@ using FluentAssertions;
 using MassTransit;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -96,6 +97,17 @@ public class CommandInteropTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
                     new CommandSendOptions { Timeout = timeout }, TestContext.Current.CancellationToken)
             : hub.GetRequiredService<IDistributionEventHubService>()
                 .GetCommandResponseAsync<MethodTestRequest, MethodTestResponse>(commandName,
+                    new MethodTestRequest { Value = "ping" }, TestContext.Current.CancellationToken, timeout);
+
+    private static Task<InteropEnvelope<InteropPayload>> HubGenericRequestAsync(ServiceProvider hub,
+        string commandName, bool shared, TimeSpan timeout) =>
+        shared
+            ? hub.GetRequiredService<IDistributionEventHubService>()
+                .GetCommandResponseAsync<MethodTestRequest, InteropEnvelope<InteropPayload>>(commandName,
+                    new MethodTestRequest { Value = "ping" },
+                    new CommandSendOptions { Timeout = timeout }, TestContext.Current.CancellationToken)
+            : hub.GetRequiredService<IDistributionEventHubService>()
+                .GetCommandResponseAsync<MethodTestRequest, InteropEnvelope<InteropPayload>>(commandName,
                     new MethodTestRequest { Value = "ping" }, TestContext.Current.CancellationToken, timeout);
 
     // ---- MassTransit requester -> command host of this version ----
@@ -212,4 +224,92 @@ public class CommandInteropTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
 
         await act.Should().ThrowAsync<DistributionTimeoutException>();
     }
+
+    // ---- the consumer of a command restarts: the next request is answered (no 404 on the send exchange) ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HubRequester_IsAnswered_AfterTheCommandConsumerRestarted(bool shared)
+    {
+        var commandName = NewCommandName();
+        var responder = await StartHubAsync("Responder");
+        var requester = await StartHubAsync("Requester");
+        ExecuteCommandHandler<MethodTestRequest> handler = async (message, respond) =>
+            await respond(new MethodTestResponse { Value = message.Value + "-pong", Instance = "hub" });
+        var first = RegisterHubResponder(responder, commandName, shared, handler);
+        await first.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+        (await HubRequestAsync(requester, commandName, shared, TimeSpan.FromSeconds(20))).Value.Should().Be("ping-pong");
+
+        await first.DisposeAsync();
+        await using var second = RegisterHubResponder(responder, commandName, shared, handler);
+        await second.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+
+        (await HubRequestAsync(requester, commandName, shared, TimeSpan.FromSeconds(20))).Value.Should().Be("ping-pong");
+    }
+
+    // ---- a generic response type (urn:message:Ns:Name[[Ns:Arg]]), as the platform's command responses are ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MassTransitRequester_GetsAGenericResponseOfTheCommandHost(bool shared)
+    {
+        var commandName = NewCommandName();
+        var hub = await StartHubAsync("Responder");
+        await using var handle = RegisterHubResponder(hub, commandName, shared, async (message, respond) =>
+            await respond(new InteropEnvelope<InteropPayload>
+            {
+                Payload = new InteropPayload { Value = message.Value + "-pong" }, Instance = "hub"
+            }));
+        await handle.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+        var mt = await StartReplicaAsync("Requester", true);
+
+        var response = await mt.RequestAsync<MethodTestRequest, InteropEnvelope<InteropPayload>>(commandName,
+            new MethodTestRequest { Value = "ping" }, TimeSpan.FromSeconds(20), shared);
+
+        response.Payload.Value.Should().Be("ping-pong");
+        response.Instance.Should().Be("hub");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HubRequester_GetsAGenericResponseOfAMassTransitResponder(bool shared)
+    {
+        var commandName = NewCommandName();
+        var mt = await StartReplicaAsync("Responder", false);
+        mt.RespondToCommand<MethodTestRequest, InteropEnvelope<InteropPayload>>(commandName,
+            message => Task.FromResult(new InteropEnvelope<InteropPayload>
+            {
+                Payload = new InteropPayload { Value = message.Value + "-pong" }, Instance = "mt"
+            }), shared);
+        var hub = await StartHubAsync("Requester");
+
+        var response = await HubGenericRequestAsync(hub, commandName, shared, TimeSpan.FromSeconds(20));
+
+        response.Payload.Value.Should().Be("ping-pong");
+        response.Instance.Should().Be("mt");
+    }
+
+    [Fact]
+    public void TheUrnOfAGenericResponse_IsTheMassTransitForm()
+    {
+        const string ns = "Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Messaging";
+
+        MessageNaming.GetUrnEntityName(typeof(InteropEnvelope<InteropPayload>))
+            .Should().Be($"{ns}:InteropEnvelope[[{ns}:InteropPayload]]");
+    }
+}
+
+/// <summary>A generic command response as the platform's responses are: a closed generic over a payload type.</summary>
+public record InteropEnvelope<T>
+{
+    public T Payload { get; init; } = default!;
+    public string Instance { get; init; } = null!;
+}
+
+public record InteropPayload
+{
+    public string Value { get; init; } = null!;
 }
