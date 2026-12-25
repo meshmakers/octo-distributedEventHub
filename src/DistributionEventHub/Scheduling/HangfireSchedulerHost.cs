@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Hangfire;
 using Hangfire.Common;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
@@ -150,6 +151,9 @@ internal sealed class HangfireSchedulerHost(CommandConsumerHost commands, IBroad
             throw new InvalidOperationException($"The recurring schedule '{key}' carries no message.");
         }
 
+        var schedulerAddress = SchedulingNames.SchedulerAddress(transport.Value, serviceAddress.InstancePrefix);
+        var envelope = JsonNode.Parse(MassTransitEnvelopeCodec.WriteMessage(payload, command.PayloadType, null)) as JsonObject
+                       ?? throw new InvalidOperationException($"The recurring schedule '{key}' carries no message.");
         var data = new HangfireRecurringScheduledMessageData
         {
             JobKey = key,
@@ -159,7 +163,8 @@ internal sealed class HangfireSchedulerHost(CommandConsumerHost commands, IBroad
             ContentType = MassTransitEnvelopeCodec.ContentType,
             FaultAddress = string.Empty,
             ResponseAddress = string.Empty,
-            Body = Encoding.UTF8.GetString(MassTransitEnvelopeCodec.WriteMessage(payload, command.PayloadType, null)),
+            SourceAddress = schedulerAddress,
+            Body = MassTransitEnvelopeCodec.Complete(envelope, schedulerAddress).ToJsonString(),
             MessageType = string.Join(";", command.PayloadType),
             CorrelationId = command.CorrelationId == Guid.Empty ? null : command.CorrelationId.ToString(),
             MessageId = null

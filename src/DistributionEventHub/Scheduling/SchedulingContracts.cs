@@ -68,6 +68,14 @@ internal static class SchedulingNames
     internal static string SchedulerQueue(string instancePrefix) =>
         CacheCommon.ApplyInstancePrefix(instancePrefix, "hangfire");
 
+    /// <summary>
+    ///     The address of the scheduler's endpoint as MassTransit wrote it into the envelopes it scheduled
+    ///     (<c>rabbitmq://host/[vhost/]dev-hangfire</c>): the source address of a scheduled message.
+    /// </summary>
+    internal static string SchedulerAddress(Configuration.BrokerTransportOptions options, string instancePrefix) =>
+        MassTransitEnvelopeCodec.BuildAddress(options.Host, options.Port, options.VHost, options.UseSsl,
+            SchedulerQueue(instancePrefix), false);
+
     internal static string ScheduleRecurringExchange(string instancePrefix) =>
         MessageNaming.GetMessageExchangeName(instancePrefix, typeof(ScheduleRecurringCommand));
 

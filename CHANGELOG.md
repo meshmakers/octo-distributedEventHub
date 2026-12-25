@@ -58,6 +58,12 @@ until a release assigns the version.
   queue to the exchange of the message type, as under MassTransit. A message that is published (not sent to the command
   address), such as the notifications of identity-services and common-services, reaches such an endpoint again
   (`ExclusiveByDesignCommandTests`).
+- A scheduled message fired by Hangfire is a complete MassTransit envelope that a Wolverine listener reads: `headers` is an
+  object and `sourceAddress` names the scheduler endpoint (`rabbitmq://host/[vhost/]{prefix}-hangfire`). The envelope stored
+  by `ScheduleRecurringSendAsync` had `"headers": null`, which Wolverine's MassTransit interop cannot read (a
+  `NullReferenceException` in `MassTransitEnvelope.TransferData`), so every fired message ended in the error queue of its
+  listener. The envelope is completed when the job is stored and again when it fires, so jobs already stored with `null`
+  fire correctly after the update (tests: `SchedulerInteropTests` with a real Wolverine listener, `HangfireSchedulerTests`).
 
 ### Known limitations
 

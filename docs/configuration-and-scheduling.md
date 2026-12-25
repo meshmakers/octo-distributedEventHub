@@ -44,3 +44,10 @@ Hangfire database are not moved; remove them there by hand. The cleanup is best 
 with a warning and a failure partway through leaves the later bindings in place, so schedules of this instance still reach the
 legacy queue. A refused unbind of a single binding is logged only at Debug; the Information line shows `n/6 accepted`. Check the broker for `{prefix}-MassTransit.Scheduling:*` bindings to `hangfire` and remove them by hand. Tests:
 `UnitTests/Configuration/HangfireSchedulerTopologyTests`, `IntegrationTests/Messaging/HangfireSchedulerIsolationTests`.
+
+**Scheduled messages are complete envelopes.** The body a recurring job stores and sends is a MassTransit envelope that
+Wolverine's interop reads: `headers` is an object (never `null`) and `sourceAddress` is the scheduler endpoint
+(`rabbitmq://host/[vhost/]{prefix}-hangfire`) unless the stored envelope names one. `HangfireSchedulerHost.Schedule`
+completes it when the job is stored, `ScheduledMessagePublisher.Rewrite` again when it fires, so a job stored with
+`"headers": null` (an earlier build of this release) fires correctly. Tests: `IntegrationTests/Messaging/SchedulerInteropTests`
+(a real Wolverine listener consumes the fired message), `UnitTests/Scheduling/HangfireSchedulerTests`.

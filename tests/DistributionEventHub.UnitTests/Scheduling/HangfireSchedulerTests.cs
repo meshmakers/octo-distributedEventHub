@@ -132,6 +132,10 @@ public class HangfireSchedulerTests
         var envelope = JsonDocument.Parse(data.Body!).RootElement;
         envelope.GetProperty("messageType")[0].GetString().Should().Be("urn:message:Test.Messages:Tick");
         envelope.GetProperty("message").GetProperty("pipeline").GetInt32().Should().Be(7);
+        // A complete envelope for Wolverine's interop: an object of headers, the scheduler's endpoint as the source.
+        envelope.GetProperty("headers").ValueKind.Should().Be(JsonValueKind.Object);
+        envelope.GetProperty("sourceAddress").GetString().Should().Be("rabbitmq://localhost/dev-hangfire");
+        data.SourceAddress.Should().Be("rabbitmq://localhost/dev-hangfire");
     }
 
     [Fact]
@@ -181,6 +185,70 @@ public class HangfireSchedulerTests
         sent.GetProperty("messageType")[0].GetString().Should().Be("urn:message:A:B");
         sent.GetProperty("message").GetProperty("v").GetInt32().Should().Be(1);
         DateTime.Parse(sent.GetProperty("sentTime").GetString()!).Year.Should().BeGreaterThan(2020);
+    }
+
+    [Fact]
+    public void AMessageStoredWithNullHeadersAndSource_IsSentAsACompleteEnvelope()
+    {
+        // The stored form of the first build of this release (and the shape of any envelope that leaves them out).
+        var data = new HangfireRecurringScheduledMessageData
+        {
+            DestinationAddress = "queue:dev-x",
+            Body = """{"messageType":["urn:message:A:B"],"message":{"v":1},"headers":null,"sourceAddress":null}"""
+        };
+
+        var sent = JsonDocument.Parse(ScheduledMessagePublisher.Rewrite(data, "queue:dev-x", "id-1",
+            "rabbitmq://broker/dev-hangfire")).RootElement;
+
+        sent.GetProperty("headers").ValueKind.Should().Be(JsonValueKind.Object);
+        sent.GetProperty("headers").EnumerateObject().Should().BeEmpty();
+        sent.GetProperty("sourceAddress").GetString().Should().Be("rabbitmq://broker/dev-hangfire");
+    }
+
+    [Fact]
+    public void AMessageWithoutHeadersAndSourceFields_IsSentAsACompleteEnvelope()
+    {
+        var data = new HangfireRecurringScheduledMessageData
+        {
+            DestinationAddress = "queue:dev-x", Body = """{"messageType":["urn:message:A:B"],"message":{"v":1}}"""
+        };
+
+        var sent = JsonDocument.Parse(ScheduledMessagePublisher.Rewrite(data, "queue:dev-x", "id-1",
+            "rabbitmq://broker/dev-hangfire")).RootElement;
+
+        sent.GetProperty("headers").ValueKind.Should().Be(JsonValueKind.Object);
+        sent.GetProperty("sourceAddress").GetString().Should().Be("rabbitmq://broker/dev-hangfire");
+    }
+
+    [Fact]
+    public void AMessageWithHeadersAndSource_KeepsThem()
+    {
+        var data = new HangfireRecurringScheduledMessageData
+        {
+            DestinationAddress = "queue:dev-x",
+            Body = """{"messageType":["urn:message:A:B"],"message":{"v":1},"headers":{"a":"b"},"sourceAddress":"rabbitmq://old/x"}"""
+        };
+
+        var sent = JsonDocument.Parse(ScheduledMessagePublisher.Rewrite(data, "queue:dev-x", "id-1",
+            "rabbitmq://broker/dev-hangfire")).RootElement;
+
+        sent.GetProperty("headers").GetProperty("a").GetString().Should().Be("b");
+        sent.GetProperty("sourceAddress").GetString().Should().Be("rabbitmq://old/x");
+    }
+
+    [Fact]
+    public void AStoredSourceAddress_IsUsedWhenTheEnvelopeHasNone()
+    {
+        var data = new HangfireRecurringScheduledMessageData
+        {
+            DestinationAddress = "queue:dev-x", SourceAddress = "rabbitmq://stored/dev-hangfire",
+            Body = """{"messageType":["urn:message:A:B"],"message":{"v":1},"sourceAddress":null}"""
+        };
+
+        var sent = JsonDocument.Parse(ScheduledMessagePublisher.Rewrite(data, "queue:dev-x", "id-1",
+            "rabbitmq://broker/dev-hangfire")).RootElement;
+
+        sent.GetProperty("sourceAddress").GetString().Should().Be("rabbitmq://stored/dev-hangfire");
     }
 
     private static (HangfireSchedulerHost Host, Mock<IRecurringJobManager> Manager) CreateHost()

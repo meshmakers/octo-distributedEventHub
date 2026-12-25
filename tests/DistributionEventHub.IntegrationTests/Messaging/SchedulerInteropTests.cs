@@ -6,7 +6,11 @@ using Hangfire;
 using Hangfire.Mongo;
 using Hangfire.Mongo.Migration.Strategies;
 using Hangfire.Mongo.Migration.Strategies.Backup;
+using System.Text.Json.Serialization;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
+using Meshmakers.Octo.Common.DistributionEventHub.Consumers;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+using Meshmakers.Octo.Common.DistributionEventHub.Scheduling;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -35,6 +39,7 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    private readonly InteropLedger _ledger = new();
     private readonly List<ServiceProvider> _hubs = [];
     private readonly List<OldSchedulerProcess> _olds = [];
     private string _prefix = null!;
@@ -168,6 +173,121 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
         await StopHubAsync(hub);
     }
 
+    // The tests below read what the fired message does at a real Wolverine listener: the probe queue of the tests above
+    // takes a message raw (BasicGet), so it would never show a message the listener's MassTransit interop cannot read.
+
+    [Fact]
+    public async Task EveryScheduledMessageTypeOfTheNewScheduler_IsConsumedByAWolverineListener()
+    {
+        // Arrange — one representative type for each message that is scheduled on this path (PipelineTriggerSchedule,
+        // NotificationScheduleTick, LifecycleWake and LeaseTrigger live in octo-common-services and
+        // octo-communication-controller-services, which this repository does not reference): same shape, same wire form.
+        var hub = await StartHubAsync(scheduler: true, consume: true);
+        var service = hub.GetRequiredService<IDistributionEventHubService>();
+        var key = Guid.NewGuid().ToString("N");
+        var now = DateTime.UtcNow;
+
+        // Act
+        await ScheduleAsync(service, "t-job", new ScheduledPipelineTriggerSchedule(key, Guid.NewGuid(), now),
+            "sched-pipeline-trigger");
+        await ScheduleAsync(service, "n-job", new ScheduledNotificationScheduleTick(key, "pref-1", Guid.NewGuid(), now),
+            "sched-notification-tick");
+        await ScheduleAsync(service, "w-job", new ScheduledLifecycleWake(key, "workload-1", now), "sched-lifecycle-wake");
+        await ScheduleAsync(service, "l-job", new ScheduledLeaseTrigger(key, "adapter-1", Guid.NewGuid(), now),
+            "sched-lease-trigger");
+
+        // Assert — a Wolverine listener consumes each of them; none ends in the error queue.
+        string[] types =
+        [
+            nameof(ScheduledPipelineTriggerSchedule), nameof(ScheduledNotificationScheduleTick),
+            nameof(ScheduledLifecycleWake), nameof(ScheduledLeaseTrigger)
+        ];
+        await WaitUntilAsync(() => types.All(t => _ledger.Count("deh", t, key) >= 1),
+            "every scheduled message type consumed");
+        await StopHubAsync(hub);
+    }
+
+    [Fact]
+    public async Task AJobStoredByMassTransit_FiredByTheNewScheduler_IsConsumedByAWolverineListener()
+    {
+        // Arrange — the MassTransit 8.5.12 scheduler stores a recurring job and ends; whatever it fired meanwhile is
+        // removed from the queue, so that only a message of the new scheduler can be consumed below.
+        const string id = "o-job";
+        var queue = $"{_prefix}-sched-old";
+        await using (var old = await StartOldAsync("server"))
+        {
+            await old.CommandAsync($"schedule {id} {ScheduleGroup} {Cron.Replace(' ', '_')} queue:{queue} 7");
+            await WaitUntilAsync(() => JobExists(id));
+        }
+
+        await PurgeIfExistsAsync(queue);
+
+        // Act — the new scheduler fires the job of the old one; a listener of the new package consumes it.
+        var hub = await StartHubAsync(scheduler: true, consume: true);
+
+        // Assert
+        await WaitUntilAsync(() => _ledger.Count("deh", "OldTick", "7") >= 1, "the job of MassTransit consumed");
+        await StopHubAsync(hub);
+    }
+
+    [Fact]
+    public async Task AJobStoredWithNullHeadersAndSourceAddress_IsRepairedWhenItFires()
+    {
+        // Arrange — a job as the first build of this release stored it: the envelope keeps "headers": null and
+        // "sourceAddress": null.
+        var hub = await StartHubAsync(scheduler: true, consume: true);
+        var key = Guid.NewGuid().ToString("N");
+        var message = new ScheduledLeaseTrigger(key, "adapter-1", Guid.NewGuid(), DateTime.UtcNow);
+        var body = Encoding.UTF8.GetString(MassTransitEnvelopeCodec.WriteMessage(
+            MassTransitEnvelopeCodec.ToElement(message), [MassTransitEnvelopeCodec.Urn(typeof(ScheduledLeaseTrigger))],
+            null));
+        using (var envelope = JsonDocument.Parse(body))
+        {
+            envelope.RootElement.GetProperty("headers").ValueKind.Should().Be(JsonValueKind.Null,
+                "this is the stored form the fix must repair");
+        }
+
+        var data = new HangfireRecurringScheduledMessageData
+        {
+            JobKey = $"stored-{ScheduleGroup}",
+            StartTime = DateTimeOffset.Now.AddMinutes(-1),
+            DestinationAddress = $"queue:{_prefix}-sched-lease-trigger",
+            ContentType = MassTransitEnvelopeCodec.ContentType,
+            FaultAddress = string.Empty,
+            ResponseAddress = string.Empty,
+            Body = body,
+            MessageType = MassTransitEnvelopeCodec.Urn(typeof(ScheduledLeaseTrigger))
+        };
+
+        // Act
+        hub.GetRequiredService<IRecurringJobManager>().AddOrUpdate<ScheduleJob>($"stored-{ScheduleGroup}",
+            x => x.SendMessage(data, null!), Cron, new RecurringJobOptions { TimeZone = TimeZoneInfo.Local });
+
+        // Assert
+        await WaitUntilAsync(() => _ledger.Count("deh", nameof(ScheduledLeaseTrigger), key) >= 1,
+            "the job with null headers consumed");
+        await StopHubAsync(hub);
+    }
+
+    private Task ScheduleAsync<T>(IDistributionEventHubService service, string id, T message, string queue)
+        where T : class =>
+        service.ScheduleRecurringSendAsync(message, $"queue:{queue}",
+            new RecurringSchedulingOptions(Cron, DateTime.Now.AddMinutes(-1), null, id, ScheduleGroup, "test",
+                SchedulingMissedEventPolicy.Skip));
+
+    private async Task PurgeIfExistsAsync(string queue)
+    {
+        try
+        {
+            await using var channel = await _connection.CreateChannelAsync(cancellationToken: Ct);
+            await channel.QueuePurgeAsync(queue, Ct);
+        }
+        catch (RabbitMQ.Client.Exceptions.OperationInterruptedException)
+        {
+            // The old scheduler had not fired yet: there is no queue to empty.
+        }
+    }
+
     private string Destination => $"queue:{_prefix}-sink";
 
     private MongoStorage CreateStorage() => new(new MongoClient(mongo.ConnectionString), _database,
@@ -188,10 +308,11 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
 
     private bool JobExists(string id) => JobEntry(id) is { Count: > 0 };
 
-    private async Task<ServiceProvider> StartHubAsync(bool scheduler)
+    private async Task<ServiceProvider> StartHubAsync(bool scheduler, bool consume = false)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddSingleton(_ledger);
         services.Configure<DistributionEventHubOptions>(o =>
         {
             o.InstancePrefix = _prefix;
@@ -211,6 +332,21 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
             if (scheduler)
             {
                 config.AddHangfireMessageScheduler();
+            }
+
+            if (consume)
+            {
+                config.AddRoutedEventConsumer<ScheduledProbeConsumer<ScheduledPipelineTriggerSchedule>,
+                    ScheduledPipelineTriggerSchedule>("sched-pipeline-trigger");
+                config.AddRoutedEventConsumer<ScheduledProbeConsumer<ScheduledNotificationScheduleTick>,
+                    ScheduledNotificationScheduleTick>("sched-notification-tick");
+                config.AddRoutedEventConsumer<ScheduledProbeConsumer<ScheduledLifecycleWake>, ScheduledLifecycleWake>(
+                    "sched-lifecycle-wake");
+                config.AddRoutedEventConsumer<ScheduledProbeConsumer<ScheduledLeaseTrigger>, ScheduledLeaseTrigger>(
+                    "sched-lease-trigger");
+                // The message of the MassTransit test scheduler: its URN is urn:message:OldSchedulerHost:OldTick.
+                config.AddRoutedEventConsumer<ScheduledProbeConsumer<OldSchedulerHost.OldTick>,
+                    OldSchedulerHost.OldTick>("sched-old");
             }
         });
         var provider = services.BuildServiceProvider();
@@ -439,4 +575,52 @@ public class SchedulerInteropTests(RabbitMqFixture rabbitMq, MongoDbFixture mong
             throw new DirectoryNotFoundException("The OldSchedulerHost project was not found above the test output.");
         }
     }
+}
+
+/// <summary>A message of the scheduled-message tests; <see cref="Key" /> says which test sent it.</summary>
+public interface IScheduledProbe
+{
+    [JsonIgnore]
+    string Key { get; }
+}
+
+public sealed class ScheduledProbeConsumer<T>(InteropLedger ledger) : IDistributedConsumer<T>
+    where T : class, IScheduledProbe
+{
+    public Task ConsumeAsync(IDistributedContext<T> context)
+    {
+        ledger.Add("deh", typeof(T).Name, context.Message.Key);
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>Shaped like <c>PipelineTriggerSchedule</c> (octo-common-services).</summary>
+public record ScheduledPipelineTriggerSchedule(string TenantId, Guid CorrelationId, DateTime Timestamp)
+    : IScheduledProbe
+{
+    [JsonIgnore]
+    public string Key => TenantId;
+}
+
+/// <summary>Shaped like <c>NotificationScheduleTick</c> (octo-common-services).</summary>
+public record ScheduledNotificationScheduleTick(string TenantId, string PreferenceRtId, Guid CorrelationId,
+    DateTime Timestamp) : IScheduledProbe
+{
+    [JsonIgnore]
+    public string Key => TenantId;
+}
+
+/// <summary>Shaped like the <c>LifecycleWake</c> message of the communication controller.</summary>
+public record ScheduledLifecycleWake(string TenantId, string WorkloadRtId, DateTime Timestamp) : IScheduledProbe
+{
+    [JsonIgnore]
+    public string Key => TenantId;
+}
+
+/// <summary>Shaped like the <c>LeaseTrigger</c> message of the communication controller.</summary>
+public record ScheduledLeaseTrigger(string TenantId, string AdapterRtId, Guid CorrelationId, DateTime Timestamp)
+    : IScheduledProbe
+{
+    [JsonIgnore]
+    public string Key => TenantId;
 }

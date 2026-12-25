@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
+using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
@@ -26,10 +27,14 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
     private IChannel? _channel;
     private bool _disposed;
 
-    public ScheduledMessagePublisher(IOptions<BrokerTransportOptions> options, ILogger<ScheduledMessagePublisher> logger)
+    private readonly IBroadcastServiceAddress? _serviceAddress;
+
+    public ScheduledMessagePublisher(IOptions<BrokerTransportOptions> options, ILogger<ScheduledMessagePublisher> logger,
+        IBroadcastServiceAddress? serviceAddress = null)
     {
         _options = options;
         _logger = logger;
+        _serviceAddress = serviceAddress;
     }
 
     /// <summary>
@@ -80,7 +85,8 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
         var exchange = ExchangeOf(destination);
         var queue = QueueOf(destination);
         var messageId = !string.IsNullOrEmpty(data.MessageId) ? data.MessageId : Guid.NewGuid().ToString();
-        var body = Encoding.UTF8.GetBytes(Rewrite(data, destination, messageId));
+        var schedulerAddress = SchedulingNames.SchedulerAddress(_options.Value, _serviceAddress?.InstancePrefix ?? string.Empty);
+        var body = Encoding.UTF8.GetBytes(Rewrite(data, destination, messageId, schedulerAddress));
         var properties = new BasicProperties
         {
             ContentType = string.IsNullOrWhiteSpace(data.ContentType)
@@ -103,8 +109,14 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
         await PublishAsync(exchange, body, properties, cancellationToken, queue).ConfigureAwait(false);
     }
 
-    /// <summary>The stored envelope with the fields of this send: message id, destination and sent time.</summary>
-    internal static string Rewrite(HangfireScheduledMessageData data, string destination, string messageId)
+    /// <summary>
+    ///     The stored envelope with the fields of this send: message id, destination and sent time. The envelope is made
+    ///     complete for Wolverine's interop (<see cref="MassTransitEnvelopeCodec.Complete" />), also when the job was
+    ///     stored with <c>"headers": null</c> and <c>"sourceAddress": null</c>: the source is the stored one, else the
+    ///     scheduler's endpoint.
+    /// </summary>
+    internal static string Rewrite(HangfireScheduledMessageData data, string destination, string messageId,
+        string? schedulerAddress = null)
     {
         if (JsonNode.Parse(data.Body ?? "{}") is not JsonObject envelope)
         {
@@ -119,6 +131,8 @@ internal sealed class ScheduledMessagePublisher : IDisposable, IAsyncDisposable
             envelope["conversationId"] ??= data.ConversationId;
         }
 
+        MassTransitEnvelopeCodec.Complete(envelope,
+            !string.IsNullOrWhiteSpace(data.SourceAddress) ? data.SourceAddress : schedulerAddress);
         return envelope.ToJsonString();
     }
 

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using RabbitMQ.Client;
 using Wolverine.Runtime.Serialization;
 
@@ -65,6 +66,28 @@ internal static class MassTransitEnvelopeCodec
             ExpirationTime = timeToLive is { } ttl ? DateTime.UtcNow + ttl : null,
             SentTime = DateTime.UtcNow
         });
+    }
+
+    /// <summary>
+    ///     Makes a stored or scheduled envelope one that Wolverine's MassTransit interop can read: <c>headers</c> is an
+    ///     object (Wolverine's <c>MassTransitEnvelope.TransferData</c> loops over it, and <c>"headers": null</c> in the
+    ///     JSON makes it <c>null</c>) and <c>sourceAddress</c> names the sender. A value that is set stays.
+    /// </summary>
+    internal static JsonObject Complete(JsonObject envelope, string? sourceAddress)
+    {
+        if (envelope["headers"] is not JsonObject)
+        {
+            envelope["headers"] = new JsonObject();
+        }
+
+        var hasSource = envelope["sourceAddress"] is JsonValue value && value.TryGetValue<string>(out var text) &&
+                        !string.IsNullOrWhiteSpace(text);
+        if (!hasSource && !string.IsNullOrWhiteSpace(sourceAddress))
+        {
+            envelope["sourceAddress"] = sourceAddress;
+        }
+
+        return envelope;
     }
 
     /// <summary>The message types an envelope of <paramref name="type" /> carries: the type, then its bases and interfaces of this world.</summary>
