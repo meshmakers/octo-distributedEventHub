@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
@@ -235,11 +236,20 @@ public class EndpointRecoveryTests : IAsyncLifetime
                 return false;
             }
         }, Patience, TimeSpan.FromSeconds(1));
-        await TestHelpers.WaitForConditionAsync(async () =>
+        try
         {
-            var consumers = EventQueueConsumers(await _broker.ListQueuesAsync());
-            return consumers.Count > 0 && consumers.Values.All(c => c == 1);
-        }, Patience, TimeSpan.FromSeconds(1));
+            await TestHelpers.WaitForConditionAsync(async () =>
+            {
+                var consumers = EventQueueConsumers(await _broker.ListQueuesAsync());
+                return consumers.Count > 0 && consumers.Values.All(c => c == 1);
+            }, Patience, TimeSpan.FromSeconds(1));
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"Not one consumer per queue. Queues: {await _broker.ListQueuesAsync()} " +
+                                       $"Victim log: {_victimLog.Tail(40)}", e);
+        }
+
         await AssertOneConsumerPerQueueAsync();
         await AssertEverythingArrivesOnceAsync("after");
     }
@@ -265,6 +275,90 @@ public class EndpointRecoveryTests : IAsyncLifetime
             "a round of the supervisor reuses its probe connection instead of logging in again");
         await AssertEverythingArrivesOnceAsync("after");
     }
+
+    /// <summary>
+    ///     The supervisor probes the queues of the process (the broadcast service queue, a routed queue with a random name)
+    ///     every round from its own probe connection. The broker answers without a channel exception, so its log has no
+    ///     RESOURCE_LOCKED, and the messages still arrive. The queues stay exclusive and not durable, as MassTransit
+    ///     declares them, and go away with the process.
+    /// </summary>
+    [Fact]
+    public async Task SupervisorProbe_QueuesOfTheProcess_NoChannelExceptionAndGoneWithTheProcess()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var routed = new ConcurrentQueue<string>();
+        var control = _victim.GetRequiredService<IEventHubControl>();
+        var topic = control.RegisterRoutedEventConsumer<RecoveryTick>("probe-topic", "probe.#", tick =>
+        {
+            routed.Enqueue(tick.Id);
+            return Task.CompletedTask;
+        });
+        await topic.WaitUntilReadyAsync(token);
+        await AssertEverythingArrivesOnceAsync("before");
+
+        // At least three rounds of the supervisor while every queue runs.
+        await Task.Delay(WolverineMessagingHost.InitialPause * 3 + TimeSpan.FromSeconds(2), token);
+
+        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
+            "a probe of a queue of this process is no channel exception. Victim log: {0}", _victimLog.Tail(20));
+        _victim.GetRequiredService<WolverineMessagingHost>().ExclusiveQueueProbes.Should().Be(0,
+            "no connection was lost, so the exclusive queues are not looked for before the fallback interval");
+        await _peer.GetRequiredService<IDistributionEventHubService>()
+            .SendToExchangeAsync("probe-topic", "probe.event", new RecoveryTick { Id = "topic" }, token);
+        await TestHelpers.WaitForCondition(() => routed.Contains("topic"), Patience);
+        await AssertEverythingArrivesOnceAsync("after");
+
+        var queuesOfTheProcess = await QueuesOfTheVictimProcessAsync();
+        queuesOfTheProcess.Should().HaveCount(2, "the service queue and the routed queue. Queues: {0}",
+            string.Join(" | ", await _broker.ListQueueFlagsAsync()));
+        // name, durable, auto_delete, exclusive, arguments
+        queuesOfTheProcess.Should().OnlyContain(q => Regex.IsMatch(q, @"^\S+\tfalse\t(true|false)\ttrue\t"),
+            "not durable and exclusive, as MassTransit declares them");
+
+        await control.StopAsync(token);
+        await TestHelpers.WaitForConditionAsync(async () => (await QueuesOfTheVictimProcessAsync()).Count == 0,
+            Patience, TimeSpan.FromSeconds(1));
+        await topic.DisposeAsync();
+    }
+
+    /// <summary>
+    ///     The exclusive service queue of the process is deleted at the broker while every connection stays up (an
+    ///     operator, a policy): no public event of Wolverine reports it, so the slow fallback of the supervisor finds it
+    ///     (within <see cref="WolverineMessagingHost.ExclusiveQueueFallbackInterval" />) and the broadcasts reach the
+    ///     process again.
+    /// </summary>
+    [Fact]
+    public async Task ServiceQueueDeletedWhileConnectionsStayUp_BroadcastsArriveAgain()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+        var serviceQueue = (await QueuesOfTheVictimProcessAsync()).Single().Split('\t')[0];
+
+        await _broker.DeleteQueueAsync(serviceQueue);
+
+        var hub = _peer.GetRequiredService<IDistributionEventHubService>();
+        try
+        {
+            await TestHelpers.WaitForConditionAsync(async () =>
+            {
+                await hub.PublishAsync(new RecoveryBroadcast { Id = "deleted" }, TestContext.Current.CancellationToken);
+                return _received.Count("broadcast", "deleted") > 0;
+            }, WolverineMessagingHost.ExclusiveQueueFallbackInterval + Patience, TimeSpan.FromSeconds(2));
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"No broadcast after the queue was deleted. Queues: {await _broker.ListQueuesAsync()} " +
+                                       $"Victim log: {_victimLog.Tail(30)}", e);
+        }
+
+        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
+            "the fallback looked for the service queue after it was gone (404), never while it was there");
+        await AssertOneConsumerPerQueueAsync();
+    }
+
+    private async Task<List<string>> QueuesOfTheVictimProcessAsync() => (await _broker.ListQueueFlagsAsync())
+        .Where(q => q.Contains("octo::service::victim", StringComparison.OrdinalIgnoreCase) ||
+                    q.Contains("probe-topic-", StringComparison.Ordinal))
+        .ToList();
 
     /// <summary>The broker only goes away and comes back: MassTransit reconnects, no endpoint gives up.</summary>
     [Fact]

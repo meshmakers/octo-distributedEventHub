@@ -39,6 +39,20 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     internal static readonly TimeSpan LoginRefusedPause = TimeSpan.FromSeconds(60);
 
     /// <summary>
+    ///     How often the supervisor looks for a lost exclusive queue when nothing told it that a connection was lost. A
+    ///     passive declare of an exclusive queue from the probe connection is a RESOURCE_LOCKED channel exception the broker
+    ///     logs as an error while the queue is there (AB#11783), so it runs only after a lost connection and as this slow
+    ///     fallback, for a loss no event reports (a queue deleted at the broker while every connection stays up).
+    /// </summary>
+    internal static readonly TimeSpan ExclusiveQueueFallbackInterval = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    ///     How many rounds the supervisor looks for lost exclusive queues after a lost or recovered connection: the queues
+    ///     go away with the connection, and Wolverine's own recovery may still be running in the first round.
+    /// </summary>
+    internal const int ExclusiveQueueCheckRounds = 3;
+
+    /// <summary>
     ///     How often and how long apart a send is tried again while the broker or the connection is away. MassTransit 8.5.12
     ///     did the same in our configuration (nothing overrides it): <c>RabbitMqSendTransportContext.Send</c> runs the send
     ///     through <c>HostConfigurationRetryExtensions.Retry</c> with the host's send retry policy
@@ -453,6 +467,22 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private IConnection? _probeConnection;
     private readonly SemaphoreSlim _probeGate = new(1, 1);
 
+    /// <summary>Set (1) when the broker closed the probe connection or it had to be opened again.</summary>
+    private int _probeConnectionLost;
+
+    /// <summary>Rounds left in which the supervisor looks for lost exclusive queues (see <see cref="ExclusiveQueueCheckRounds" />).</summary>
+    private int _exclusiveCheckRoundsLeft;
+
+    /// <summary>The Wolverine transport whose <see cref="RabbitMqTransport.ReconnectAttempts" /> were seen last, and their count.</summary>
+    private RabbitMqTransport? _reconnectsTransport;
+    private int _reconnectsSeen;
+
+    private long _nextExclusiveFallbackTicks;
+    private int _exclusiveQueueProbes;
+
+    /// <summary>How many passive declares of exclusive queues the supervisor sent so far (for the tests).</summary>
+    internal int ExclusiveQueueProbes => Volatile.Read(ref _exclusiveQueueProbes);
+
     /// <summary>
     ///     The supervisor's round probe: reuses one connection of its own for every round instead of a login per round. An
     ///     open connection is checked with a channel (a round trip); a closed or broken one is dropped and opened again,
@@ -478,12 +508,45 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             }
 
             await DropProbeConnectionAsync().ConfigureAwait(false);
-            _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+            _probeConnection = await OpenProbeConnectionAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _probeGate.Release();
         }
+    }
+
+    private bool _probeConnectionOpenedBefore;
+
+    /// <summary>
+    ///     Opens the probe connection (call with the probe gate held). Opening it again, and every close or recovery the
+    ///     broker or the network caused, means that connections of this process were lost: the supervisor then looks for
+    ///     lost exclusive queues.
+    /// </summary>
+    private async Task<IConnection> OpenProbeConnectionAsync(CancellationToken cancellationToken)
+    {
+        var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (_probeConnectionOpenedBefore)
+        {
+            Volatile.Write(ref _probeConnectionLost, 1);
+        }
+
+        _probeConnectionOpenedBefore = true;
+        connection.ConnectionShutdownAsync += (_, e) =>
+        {
+            if (e.Initiator != ShutdownInitiator.Application)
+            {
+                Volatile.Write(ref _probeConnectionLost, 1);
+            }
+
+            return Task.CompletedTask;
+        };
+        connection.RecoverySucceededAsync += (_, _) =>
+        {
+            Volatile.Write(ref _probeConnectionLost, 1);
+            return Task.CompletedTask;
+        };
+        return connection;
     }
 
     /// <summary>Call with the probe gate held.</summary>
@@ -512,7 +575,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         {
             if (_probeConnection is not { IsOpen: true })
             {
-                _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+                _probeConnection = await OpenProbeConnectionAsync(cancellationToken).ConfigureAwait(false);
             }
 
             await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
@@ -1019,22 +1082,32 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// <summary>
     ///     A queue that goes away with its connection (auto-delete, exclusive, non-durable) is gone while the broker keeps
     ///     running: when the listening connection is lost and recovered, Wolverine's consumer does not declare it again.
-    ///     Every round the supervisor looks for such a queue (a passive declare: a missing queue answers 404, an exclusive
-    ///     one owned by another connection 405) and restarts its endpoint, which declares queue and bindings again.
+    ///     The supervisor looks for such a queue (a passive declare: a missing queue answers 404, an exclusive one owned by
+    ///     another connection 405) and restarts its endpoint, which declares queue and bindings again.
+    ///     A non-exclusive queue is looked for every round. An exclusive queue only belongs to the listening connection of
+    ///     Wolverine, so the passive declare from the probe connection is a RESOURCE_LOCKED channel exception while the
+    ///     queue is there (AB#11783); it is looked for only in the <see cref="ExclusiveQueueCheckRounds" /> rounds after a
+    ///     connection of this process was lost or recovered, and every <see cref="ExclusiveQueueFallbackInterval" />.
     /// </summary>
     private async Task RestartLostQueuesAsync(CancellationToken cancellationToken)
     {
+        var checkExclusive = ShouldCheckExclusiveQueues();
         ListenerRegistration[] volatileQueues;
         lock (_lock)
         {
             volatileQueues = _registrations
                 .Where(r => r.State == ListenerState.Running && r.Endpoint != null && !r.Disposed &&
-                            (r.Spec.AutoDelete || r.Spec.Exclusive || !r.Spec.Durable))
+                            (r.Spec.Exclusive ? checkExclusive : r.Spec.AutoDelete || !r.Spec.Durable))
                 .ToArray();
         }
 
         foreach (var registration in volatileQueues)
         {
+            if (registration.Spec.Exclusive)
+            {
+                Interlocked.Increment(ref _exclusiveQueueProbes);
+            }
+
             if (await QueueExistsAsync(registration.Spec.QueueName, cancellationToken).ConfigureAwait(false) != false)
             {
                 continue;
@@ -1057,6 +1130,59 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
     }
 
+    /// <summary>
+    ///     Whether this round looks for lost exclusive queues: in the <see cref="ExclusiveQueueCheckRounds" /> rounds after the
+    ///     probe connection was lost or Wolverine recovered one of its connections (its public
+    ///     <see cref="RabbitMqTransport.ReconnectAttempts" />), and once every <see cref="ExclusiveQueueFallbackInterval" />.
+    ///     Wolverine reports no other loss through a public event (its listening connection and consumers are internal), so a
+    ///     queue deleted at the broker while every connection stays up is found by the fallback.
+    /// </summary>
+    private bool ShouldCheckExclusiveQueues()
+    {
+        string? reason = null;
+        var transport = _transport;
+        if (!ReferenceEquals(transport, _reconnectsTransport))
+        {
+            // A new host: every endpoint of it is started (and declared) again, nothing is lost yet.
+            _reconnectsTransport = transport;
+            _reconnectsSeen = transport?.ReconnectAttempts ?? 0;
+        }
+        else if (transport != null && transport.ReconnectAttempts != _reconnectsSeen)
+        {
+            _reconnectsSeen = transport.ReconnectAttempts;
+            reason = "Wolverine recovered a broker connection";
+        }
+
+        if (Interlocked.Exchange(ref _probeConnectionLost, 0) != 0)
+        {
+            reason ??= "the probe connection was lost";
+        }
+
+        if (reason != null)
+        {
+            _logger.LogDebug("Looking for lost exclusive queues in the next {Rounds} rounds: {Reason}",
+                ExclusiveQueueCheckRounds, reason);
+            _exclusiveCheckRoundsLeft = ExclusiveQueueCheckRounds;
+        }
+
+        // The first round only starts the fallback clock: the endpoints were just declared.
+        var now = Stopwatch.GetTimestamp();
+        var fallbackDue = _nextExclusiveFallbackTicks != 0 && now >= _nextExclusiveFallbackTicks;
+        if (fallbackDue || _nextExclusiveFallbackTicks == 0)
+        {
+            _nextExclusiveFallbackTicks =
+                now + (long)(ExclusiveQueueFallbackInterval.TotalSeconds * Stopwatch.Frequency);
+        }
+
+        if (_exclusiveCheckRoundsLeft > 0)
+        {
+            _exclusiveCheckRoundsLeft--;
+            return true;
+        }
+
+        return fallbackDue;
+    }
+
     /// <summary>True when the queue exists (also an exclusive one of another connection), false when it is gone, null when unknown.</summary>
     internal async Task<bool?> QueueExistsAsync(string queueName, CancellationToken cancellationToken)
     {
@@ -1065,7 +1191,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         {
             if (_probeConnection is not { IsOpen: true })
             {
-                _probeConnection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+                _probeConnection = await OpenProbeConnectionAsync(cancellationToken).ConfigureAwait(false);
             }
 
             await using var channel = await _probeConnection.CreateChannelAsync(cancellationToken: cancellationToken)
