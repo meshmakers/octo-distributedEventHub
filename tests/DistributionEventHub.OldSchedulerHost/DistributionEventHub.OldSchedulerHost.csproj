@@ -4,7 +4,7 @@
          MassTransit.Hangfire, Hangfire.Mongo as the services use it), run as a process of its own by the integration
          tests: Hangfire's type resolver is global in a process, so the two worlds cannot share one. -->
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <AssemblyName>OldSchedulerHost</AssemblyName>
         <RootNamespace>OldSchedulerHost</RootNamespace>
         <OutputType>Exe</OutputType>
@@ -22,7 +22,7 @@
         <PackageReference Include="MassTransit.Hangfire" Version="8.5.12" />
         <PackageReference Include="Hangfire.Mongo" Version="1.16.2" />
         <PackageReference Include="Hangfire.NetCore" Version="1.8.25" />
-        <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
+        <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
     </ItemGroup>
 
 </Project>

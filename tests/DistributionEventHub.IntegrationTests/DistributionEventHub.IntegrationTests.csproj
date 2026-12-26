@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <AssemblyName>Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests</AssemblyName>
         <RootNamespace>Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests</RootNamespace>
         <ImplicitUsings>enable</ImplicitUsings>
@@ -26,9 +26,9 @@
         <PackageReference Include="Hangfire.Mongo" Version="1.16.2" />
         <!-- Test-only: the old MassTransit 8.5.12 side of the interop tests; the hub itself has no MassTransit reference. -->
         <PackageReference Include="MassTransit.RabbitMQ" Version="8.5.12" />
-        <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.15" />
-        <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.15" />
-        <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.1" />
+        <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
+        <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
+        <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.1.0" />
         <PackageReference Include="coverlet.collector" Version="10.1.1">
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
             <PrivateAssets>all</PrivateAssets>
