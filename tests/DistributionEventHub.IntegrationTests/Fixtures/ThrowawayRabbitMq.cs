@@ -104,6 +104,24 @@ public sealed class ThrowawayRabbitMq : IAsyncDisposable
         return (stdout + stderr).Split($"user '{VictimUser}' authenticated").Length - 1;
     }
 
+    /// <summary>How often <paramref name="text" /> occurs in the broker's own log so far (e.g. a channel exception).</summary>
+    public async Task<int> CountInBrokerLogAsync(string text)
+    {
+        var (stdout, stderr) = await _container.GetLogsAsync();
+        return (stdout + stderr).Split(text).Length - 1;
+    }
+
+    /// <summary>Deletes a queue at the broker (also an exclusive one of another connection), as an operator would.</summary>
+    public Task DeleteQueueAsync(string queueName) => ControlAsync("delete_queue", queueName);
+
+    /// <summary>One line per queue: name, durable, auto_delete, exclusive and arguments, separated by tabs.</summary>
+    public async Task<IReadOnlyList<string>> ListQueueFlagsAsync()
+    {
+        var result = await _container.ExecAsync(["rabbitmqctl", "list_queues", "name", "durable", "auto_delete",
+            "exclusive", "arguments", "--no-table-headers"]);
+        return result.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
     /// <summary>Name, ready messages and consumers of every queue, to explain a failed assertion.</summary>
     public async Task<string> ListQueuesAsync()
     {

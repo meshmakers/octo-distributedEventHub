@@ -939,6 +939,29 @@ and without the `ready` tag on purpose: a broker outage must not take a service 
 A hub that is not started reports Unhealthy with `data.Started = false` and an empty `Endpoints` (consumers such as the
 adapter's `MessageEndpointMonitor` do not judge it as an outage).
 
+### Event queues that go away while the broker runs
+
+A queue that goes away with its connection (exclusive, auto-delete or not durable) is not declared again by Wolverine
+when its listening connection is lost and recovered. The supervisor of the event host looks for such queues with a
+passive declare from its probe connection (`octo-eventhub-topology`): a missing queue answers 404, and the endpoint is
+restarted, which declares queue and bindings again.
+
+| Queue | Looked for | Why |
+|---|---|---|
+| non-exclusive (auto-delete or not durable) | every round (5 s) | the passive declare answers without a channel exception while the queue is there |
+| exclusive (the service queue of an instance, routed queues with a random name) | in the 3 rounds (`ExclusiveQueueCheckRounds`) after a lost or recovered connection, and every 5 minutes (`ExclusiveQueueFallbackInterval`) | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error (AB#11783) |
+
+A lost or recovered connection is any of: the broker or the network closed the probe connection, it had to be opened
+again or recovered by itself, or Wolverine's public `RabbitMqTransport.ReconnectAttempts` grew. The exclusive queues stay
+exclusive: a non-exclusive service queue let the client's automatic recovery attach its old consumers next to the new
+one (3 consumers after a lost connection). A passive declare on Wolverine's own listening connection would answer
+without a channel exception, but that connection, its channels and the broker's consumer cancel (`basic.cancel`) are
+internal to Wolverine; the event hub does not read Wolverine's log texts. So a queue deleted at the broker while every
+connection stays up is found by the fallback, within 5 minutes
+(`EndpointRecoveryTests.ServiceQueueDeletedWhileConnectionsStayUp_BroadcastsArriveAgain`).
+`EndpointRecoveryTests.SupervisorProbe_QueuesOfTheProcess_NoChannelExceptionAndGoneWithTheProcess` pins that the
+steady state writes no `resource_locked` to the broker log.
+
 ### Command endpoints (command consumer host)
 
 Command consumers (`AddCommandConsumer`, `RegisterCommandConsumer`) do not run on MassTransit any more (AB#11755): the
