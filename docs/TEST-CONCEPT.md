@@ -4,7 +4,7 @@ applies_to: tests/**
 ---
 # Test Concept - DistributionEventHub
 
-The library has two test projects under `tests/`, both `net10.0`, xUnit v3 (`xunit.v3.mtp-off`) with FluentAssertions.
+The library has two test projects under `tests/`, both `net11.0`, xUnit v3 (`xunit.v3.mtp-off`) with FluentAssertions.
 Read the tests themselves for the behaviour they pin; this file only says how the suite is organised and run.
 
 | Project | Needs | Mocks and fixtures | Trait |
