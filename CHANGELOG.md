@@ -65,6 +65,14 @@ until a release assigns the version.
   listener. The envelope is completed when the job is stored and again when it fires, so jobs already stored with `null`
   fire correctly after the update (tests: `SchedulerInteropTests` with a real Wolverine listener, `HangfireSchedulerTests`).
 
+- **AB#11783** — The event host no longer floods the broker log with `resource_locked`. Its supervisor looked for lost
+  queues every 5 s with a passive declare from its own probe connection; for an exclusive per-instance queue (the service
+  queue of every instance, the routed queues with a random name) the broker answers that with a RESOURCE_LOCKED channel
+  exception and logs it as an error (about 2 lines per exclusive queue every 5 s). Exclusive queues stay exclusive and are now looked
+  for only in the 3 rounds after a lost or recovered connection (the probe connection was closed or opened again, or
+  Wolverine's `RabbitMqTransport.ReconnectAttempts` grew) and every 5 minutes as a fallback; non-exclusive queues are
+  looked for every round as before (`EndpointRecoveryTests`).
+
 ### Known limitations
 
 - Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.
@@ -73,5 +81,9 @@ until a release assigns the version.
 - Wolverine's analyzer and source generator are kept out of consuming projects through `buildTransitive` removal; a project
   that needs them adds the package itself.
 - `Fault<T>` messages are no longer published for events.
+- An exclusive event queue deleted at the broker while every connection stays up (an operator, a policy) is declared
+  again only by the 5-minute fallback: Wolverine reports the broker's consumer cancel through no public event (AB#11783).
+  The fallback and the rounds after a lost connection each cost one `resource_locked` broker log line per exclusive queue
+  that is still there.
 - Modbus and Dilos adapters are out of this migration.
 - The health check keeps its name `masstransit-bus` (Refinery Studio finds it by that title).
