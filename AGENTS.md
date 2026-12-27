@@ -11,7 +11,7 @@ Instructions for coding agents in this repository. Detail lives in `docs/`; read
 ### Project Structure
 
 - `src/DistributionEventHub` - Core library (NuGet: `Meshmakers.Octo.Common.DistributionEventHub`)
-  - Targets `net10.0` only
+  - Targets `net11.0` only
 - `src/DistributionEventHub.MongoDB` - MongoDB GridFS integration for file caching
 - `tests/DistributionEventHub.UnitTests`, `tests/DistributionEventHub.IntegrationTests` (needs Docker)
 - `samples/` - Example services demonstrating usage patterns
