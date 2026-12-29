@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using Wolverine;
 using Wolverine.Configuration;
+using Wolverine.ErrorHandling;
 using Wolverine.RabbitMQ;
 using Wolverine.RabbitMQ.Internal;
 using Wolverine.Runtime;
@@ -65,6 +66,20 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     internal static readonly TimeSpan SendRetryMaximumPause = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    ///     How long the error queue of a per-instance endpoint (exclusive or not durable, named after the process) lives
+    ///     unused (<c>x-expires</c>; it is declared again with every fault, which restarts the clock). It is not durable and
+    ///     its exchange is auto-delete, so it disappears after the process without a cleanup. The error queues of
+    ///     durable shared queues stay durable, as before.
+    /// </summary>
+    internal static readonly TimeSpan PerInstanceErrorQueueExpiry = TimeSpan.FromHours(24);
+
+    /// <summary>
+    ///     The pause before a message that could not run because the service is shutting down is handed back to the
+    ///     broker (<see cref="ListenerShutdownException" />), so that a listener that still runs does not spin on it.
+    /// </summary>
+    internal static readonly TimeSpan ShutdownRequeuePause = TimeSpan.FromSeconds(1);
+
     private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
@@ -88,6 +103,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private CancellationTokenSource _stopSignal = new();
     private Task _loop = Task.CompletedTask;
     private volatile string? _brokerProblem;
+    private volatile bool _stopping;
 
     public WolverineMessagingHost(IOptions<BrokerTransportOptions> transportOptions, ILoggerFactory loggerFactory,
         WolverineListenerRegistry registry, IServiceProvider services)
@@ -168,6 +184,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     opts.Durability.UseSyncRetryBlock = true;
                     // Every handler is a pre-built MessageHandler: there is no code to generate, so Roslyn is not needed.
                     opts.CodeGeneration.TypeLoadMode = JasperFx.CodeGeneration.TypeLoadMode.Static;
+                    // A message that could not run because the service is shutting down goes back to the broker,
+                    // however often: a counted requeue ends in Wolverine's error path, which drops it. The
+                    // exception is thrown only while the hub stops, after a pause (EventListenerHandler), so the requeue
+                    // ends with the stop of the listeners and cannot spin.
+                    opts.OnException<ListenerShutdownException>().RequeueIndefinitely();
                     opts.UseRabbitMq(f =>
                     {
                         f.HostName = factory.HostName;
@@ -251,6 +272,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// <summary>Starts Wolverine and every receive endpoint, and supervises them until <see cref="StopAsync" />.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        _stopping = false;
         try
         {
             await EnsureHostAsync(cancellationToken).ConfigureAwait(false);
@@ -293,6 +315,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         IHost? host;
+        _stopping = true;
         // A start that waits for an unreachable broker holds the gate: it ends first (see _stopSignal).
         await Interlocked.Exchange(ref _stopSignal, new CancellationTokenSource()).CancelAsync().ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -346,6 +369,16 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             host.Dispose();
         }
     }
+
+    /// <summary>
+    ///     True from the moment the service begins to shut down (<see cref="MarkStopping" />) or the hub stops, until the
+    ///     next start. Only then is a handler failure caused by a disposed container handed back to the broker instead of
+    ///     being retried and moved to the error queue.
+    /// </summary>
+    internal bool IsStopping => _stopping;
+
+    /// <summary>The service host signalled its shutdown (ApplicationStopping): the hub is about to be stopped.</summary>
+    internal void MarkStopping() => _stopping = true;
 
     /// <summary>Adds a receive endpoint at runtime. It starts at once when the host runs, else with the host.</summary>
     public ListenerRegistration Register(ListenerSpec spec)
@@ -765,7 +798,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 typeof(EventListenerHandler<>).MakeGenericType(messageHandler.MessageType),
                 spec.QueueName, messageHandler.Handler,
                 (Func<object, Exception, Task>)((message, _) => MoveToErrorQueueAsync(spec, message)),
-                _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null)!;
+                _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null,
+                (Func<bool>)(() => _stopping), ShutdownRequeuePause)!;
             queue.RegisterStickyMessageHandler(messageHandler.MessageType, handler);
         }
 
@@ -776,11 +810,18 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         return queue;
     }
 
-    /// <summary>The error queue exists after the first fault, as MassTransit declares it when it moves a message there.</summary>
-    private async Task EnsureErrorQueueAsync(string errorQueue, CancellationToken cancellationToken)
+    /// <summary>
+    ///     The error queue exists after the first fault, as MassTransit declares it when it moves a message there. For a
+    ///     durable shared queue it is durable, as before. For a per-instance queue (<see cref="IsPerInstance" />) it is not
+    ///     durable, expires after <see cref="PerInstanceErrorQueueExpiry" /> unused, and its exchange is auto-delete, so
+    ///     nothing of it outlives the process for long; it is declared again with every fault.
+    /// </summary>
+    private async Task EnsureErrorQueueAsync(ListenerSpec spec, CancellationToken cancellationToken)
     {
+        var errorQueue = MessageNaming.GetErrorQueueName(spec.QueueName);
+        var perInstance = IsPerInstance(spec);
         var key = "error:" + errorQueue;
-        if (_exchangesSeen.ContainsKey(key))
+        if (!perInstance && _exchangesSeen.ContainsKey(key))
         {
             return;
         }
@@ -788,19 +829,45 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         await using var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
-        await channel.ExchangeDeclareAsync(errorQueue, "fanout", true, false, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        await channel.QueueDeclareAsync(errorQueue, true, false, false, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        await channel.QueueBindAsync(errorQueue, errorQueue, string.Empty, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
+        var (durable, autoDeleteExchange, arguments) = ErrorQueueTopology(spec);
+        try
+        {
+            await channel.ExchangeDeclareAsync(errorQueue, "fanout", durable, autoDeleteExchange,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            await channel.QueueDeclareAsync(errorQueue, durable, false, false, arguments,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            await channel.QueueBindAsync(errorQueue, errorQueue, string.Empty, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (RabbitMQ.Client.Exceptions.OperationInterruptedException e) when (perInstance &&
+                                                                                  e.ShutdownReason?.ReplyCode == 406)
+        {
+            // An error queue of this name was declared durable by an earlier version: the message goes there.
+            _logger.LogDebug(e, "The error queue {Queue} exists with other flags; using it", errorQueue);
+        }
+
+        // The send of the message must not declare the exchange again (durable): it exists now.
+        _exchangesSeen[errorQueue] = 0;
         _exchangesSeen[key] = 0;
     }
 
+    /// <summary>
+    ///     A queue of one process: exclusive (the service queue of the instance, a topic consumer) or not durable. Its error
+    ///     queue must not outlive it.
+    /// </summary>
+    internal static bool IsPerInstance(ListenerSpec spec) => spec.Exclusive || !spec.Durable;
+
+    /// <summary>Durability, auto-delete of the exchange and arguments of the error queue of <paramref name="spec" />.</summary>
+    internal static (bool Durable, bool AutoDeleteExchange, IDictionary<string, object?>? Arguments) ErrorQueueTopology(
+        ListenerSpec spec) =>
+        IsPerInstance(spec)
+            ? (false, true,
+                new Dictionary<string, object?> { ["x-expires"] = (long)PerInstanceErrorQueueExpiry.TotalMilliseconds })
+            : (true, false, null);
+
     private async Task MoveToErrorQueueAsync(ListenerSpec spec, object message)
     {
-        await EnsureErrorQueueAsync(MessageNaming.GetErrorQueueName(spec.QueueName), CancellationToken.None)
-            .ConfigureAwait(false);
+        await EnsureErrorQueueAsync(spec, CancellationToken.None).ConfigureAwait(false);
         await SendToExchangeAsync(MessageNaming.GetErrorQueueName(spec.QueueName), "fanout", null, message,
             CancellationToken.None).ConfigureAwait(false);
     }
@@ -1243,6 +1310,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     public async ValueTask DisposeAsync()
     {
+        _stopping = true;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
