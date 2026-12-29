@@ -277,9 +277,9 @@ public class EndpointRecoveryTests : IAsyncLifetime
     }
 
     /// <summary>
-    ///     The supervisor probes the queues of the process (the broadcast service queue, a routed queue with a random name)
-    ///     every round from its own probe connection. The broker answers without a channel exception, so its log has no
-    ///     RESOURCE_LOCKED, and the messages still arrive. The queues stay exclusive and not durable, as MassTransit
+    ///     The supervisor never probes the exclusive queues of the process (the broadcast service queue, a routed queue
+    ///     with a random name) from its own probe connection, so the broker log has no RESOURCE_LOCKED, and the messages
+    ///     still arrive. The queues stay exclusive and not durable, as MassTransit
     ///     declares them, and go away with the process.
     /// </summary>
     [Fact]
@@ -302,7 +302,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
         (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
             "a probe of a queue of this process is no channel exception. Victim log: {0}", _victimLog.Tail(20));
         _victim.GetRequiredService<WolverineMessagingHost>().ExclusiveQueueProbes.Should().Be(0,
-            "no connection was lost, so the exclusive queues are not looked for before the fallback interval");
+            "an exclusive queue is never looked for from the probe connection");
         await _peer.GetRequiredService<IDistributionEventHubService>()
             .SendToExchangeAsync("probe-topic", "probe.event", new RecoveryTick { Id = "topic" }, token);
         await TestHelpers.WaitForCondition(() => routed.Contains("topic"), Patience);
@@ -323,36 +323,205 @@ public class EndpointRecoveryTests : IAsyncLifetime
 
     /// <summary>
     ///     The exclusive service queue of the process is deleted at the broker while every connection stays up (an
-    ///     operator, a policy): no public event of Wolverine reports it, so the slow fallback of the supervisor finds it
-    ///     (within <see cref="WolverineMessagingHost.ExclusiveQueueFallbackInterval" />) and the broadcasts reach the
-    ///     process again.
+    ///     operator, a policy): the broker cancels the consumer, Wolverine cannot consume from the queue again and its
+    ///     listener stops reporting Connected. The supervisor reads that from the listener's own channel and restarts the
+    ///     endpoint within <see cref="WolverineMessagingHost.LostListenerRounds" /> rounds (plus the round that sees it
+    ///     first), without a passive declare from the probe connection, and the broadcasts reach the process again.
     /// </summary>
     [Fact]
-    public async Task ServiceQueueDeletedWhileConnectionsStayUp_BroadcastsArriveAgain()
+    public async Task ServiceQueueDeletedWhileConnectionsStayUp_RestartedWithinTwoRoundsAndBroadcastsArriveAgain()
     {
         await AssertEverythingArrivesOnceAsync("before");
+        var host = _victim.GetRequiredService<WolverineMessagingHost>();
         var serviceQueue = (await QueuesOfTheVictimProcessAsync()).Single().Split('\t')[0];
+        var restartsBefore = host.LostListenerRestarts;
+
+        await _broker.DeleteQueueAsync(serviceQueue);
+        var deletedAt = DateTime.UtcNow;
+
+        var bound = WolverineMessagingHost.InitialPause * (WolverineMessagingHost.LostListenerRounds + 1) +
+                    TimeSpan.FromSeconds(10);
+        try
+        {
+            await TestHelpers.WaitForCondition(() => host.LostListenerRestarts > restartsBefore, bound);
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"The endpoint of the deleted queue was not restarted within {bound}. Queues: " +
+                                       $"{await _broker.ListQueuesAsync()} Victim log: {_victimLog.Tail(30)}", e);
+        }
+
+        var restartedAfter = DateTime.UtcNow - deletedAt;
+        await AssertBroadcastArrivesAsync("deleted");
+        restartedAfter.Should().BeLessThanOrEqualTo(bound);
+        _victimLog.Count("The receive endpoint ").Should().BeGreaterThan(0, "the restart names the lost listener");
+        host.ExclusiveQueueProbes.Should().Be(0, "the loss was read from the listener, not from the probe connection");
+        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
+            "no connection but the listening one touched the exclusive queue");
+        await AssertOneConsumerPerQueueAsync();
+    }
+
+    /// <summary>
+    ///     The broker stays up and drops every connection of the process: its exclusive queues go away with the listening
+    ///     connection. After Wolverine reconnected, its listeners cannot consume; the supervisor restarts them within
+    ///     <see cref="WolverineMessagingHost.LostListenerRounds" /> rounds (plus the round that sees it first), the queues
+    ///     are declared again and the broadcasts arrive with one consumer per queue; at no point is an exclusive queue
+    ///     probed from another connection.
+    /// </summary>
+    [Fact]
+    public async Task ExclusiveQueueLostWithItsConnection_DeclaredAgainAndConsumedWithoutResourceLocked()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+        var host = _victim.GetRequiredService<WolverineMessagingHost>();
+        var restartsBefore = host.LostListenerRestarts;
+
+        await _broker.CloseVictimConnectionsAsync();
+        var closedAt = DateTime.UtcNow;
+
+        var bound = WolverineMessagingHost.InitialPause * (WolverineMessagingHost.LostListenerRounds + 1) +
+                    TimeSpan.FromSeconds(10);
+        try
+        {
+            await TestHelpers.WaitForCondition(() => host.LostListenerRestarts > restartsBefore, bound);
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"No endpoint was restarted within {bound} after the connections were closed. " +
+                                       $"Queues: {await _broker.ListQueuesAsync()} Victim log: {_victimLog.Tail(30)}", e);
+        }
+
+        (DateTime.UtcNow - closedAt).Should().BeLessThanOrEqualTo(bound);
+        await AssertBroadcastArrivesAsync("reconnected");
+        try
+        {
+            await TestHelpers.WaitForConditionAsync(async () =>
+            {
+                var consumers = EventQueueConsumers(await _broker.ListQueuesAsync());
+                return consumers.Count > 0 && consumers.Values.All(c => c == 1);
+            }, Patience, TimeSpan.FromSeconds(1));
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"Not one consumer per queue. Queues: {await _broker.ListQueuesAsync()} " +
+                                       $"Victim log: {_victimLog.Tail(40)}", e);
+        }
+
+        await AssertEverythingArrivesOnceAsync("after");
+        host.ExclusiveQueueProbes.Should().Be(0, "an exclusive queue is never looked for from the probe connection");
+        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
+            "no connection but the listening one touched the exclusive queue. Victim log: {0}", _victimLog.Tail(20));
+    }
+
+    /// <summary>
+    ///     AB#11853: Wolverine's endpoint health cannot be read (the read throws in every round). The supervisor must not
+    ///     take that as "every listener consumes": it logs one warning for the streak, falls back to the passive declare for
+    ///     the exclusive queues, declares a deleted service queue again, and the broadcasts arrive again. The broker logs
+    ///     RESOURCE_LOCKED for these fallback probes, which is the accepted cost of this rare case.
+    /// </summary>
+    [Fact]
+    public async Task EndpointHealthUnreadable_ExclusiveQueueFoundByTheFallbackProbeAndDeclaredAgain()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+        var host = _victim.GetRequiredService<WolverineMessagingHost>();
+        host.BeforeEndpointHealthRead = () => throw new InvalidOperationException("endpoint health unreadable (test)");
+        var probesBefore = host.ExclusiveQueueProbes;
+
+        await TestHelpers.WaitForCondition(() => host.ExclusiveQueueProbes > probesBefore,
+            WolverineMessagingHost.InitialPause * 2 + TimeSpan.FromSeconds(10));
+        var serviceQueue = (await QueuesOfTheVictimProcessAsync()).Single().Split('\t')[0];
+        var restartsBefore = host.LostListenerRestarts;
 
         await _broker.DeleteQueueAsync(serviceQueue);
 
+        var bound = WolverineMessagingHost.InitialPause * 2 + TimeSpan.FromSeconds(10);
+        try
+        {
+            await TestHelpers.WaitForCondition(() => host.LostListenerRestarts > restartsBefore, bound);
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"The deleted queue was not declared again within {bound} while the endpoint " +
+                                       $"health was unreadable. Queues: {await _broker.ListQueuesAsync()} " +
+                                       $"Victim log: {_victimLog.Tail(30)}", e);
+        }
+
+        await AssertBroadcastArrivesAsync("unreadable");
+        _victimLog.Count("The exclusive queue ").Should().BeGreaterThan(0, "the fallback probe found the loss");
+        _victimLog.Count("Could not read the state of the receive endpoints; probing").Should().Be(1,
+            "the failed health read is a warning once per streak, not once per round");
+        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().BeGreaterThan(0,
+            "the fallback really probed the exclusive queue from the probe connection");
+        await AssertOneConsumerPerQueueAsync();
+    }
+
+    /// <summary>
+    ///     AB#11853: a process whose supervisor runs many more rounds than the old 5-minute fallback of AB#11783 held
+    ///     (60 rounds at the default pause), with a short <see cref="BrokerTransportOptions.SupervisorPause" />. Its
+    ///     exclusive queues (service queue, routed queue with a random name) are never probed from the probe connection,
+    ///     the broker log has no RESOURCE_LOCKED, no endpoint is restarted for nothing, and the messages still arrive.
+    /// </summary>
+    [Fact]
+    public async Task SteadyState_MoreRoundsThanTheOldFallbackInterval_NoExclusiveProbeAndNoResourceLocked()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var log = new RecoveryLog();
+        var steady = await StartAsync("Steady", "guest", "guest", log,
+            c => c.AddBroadcastEventConsumer<RecoveryBroadcastConsumer, RecoveryBroadcast>(),
+            supervisorPause: TimeSpan.FromMilliseconds(100));
+        try
+        {
+            var routed = new ConcurrentQueue<string>();
+            var topic = steady.GetRequiredService<IEventHubControl>().RegisterRoutedEventConsumer<RecoveryTick>(
+                "steady-topic", "steady.#", tick =>
+                {
+                    routed.Enqueue(tick.Id);
+                    return Task.CompletedTask;
+                });
+            await topic.WaitUntilReadyAsync(token);
+            var host = steady.GetRequiredService<WolverineMessagingHost>();
+            var oldFallbackRounds = (int)(TimeSpan.FromMinutes(5) / WolverineMessagingHost.InitialPause);
+            var rounds = oldFallbackRounds * 3;
+
+            await TestHelpers.WaitForCondition(() => host.SupervisorRounds >= rounds, Patience);
+
+            host.ExclusiveQueueProbes.Should().Be(0, "an exclusive queue is never looked for from the probe connection");
+            host.LostListenerRestarts.Should().Be(0, "every listener consumed in every round");
+            (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
+                "no probe of an exclusive queue in {0} rounds. Log: {1}", host.SupervisorRounds, log.Tail(20));
+            (await _broker.ListQueueFlagsAsync()).Should().Contain(q =>
+                    q.Contains("octo::service::steady", StringComparison.OrdinalIgnoreCase) &&
+                    Regex.IsMatch(q, @"^\S+\tfalse\t(true|false)\ttrue\t"),
+                "the service queue of the process is exclusive, so the test covers an exclusive queue");
+            await _peer.GetRequiredService<IDistributionEventHubService>()
+                .SendToExchangeAsync("steady-topic", "steady.event", new RecoveryTick { Id = "steady" }, token);
+            await TestHelpers.WaitForCondition(() => routed.Contains("steady"), Patience);
+            await topic.DisposeAsync();
+        }
+        finally
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            await steady.GetRequiredService<IEventHubControl>().StopAsync(timeout.Token);
+            await steady.DisposeAsync();
+        }
+    }
+
+    /// <summary>Publishes a broadcast until the victim received it (its service queue may still be coming back).</summary>
+    private async Task AssertBroadcastArrivesAsync(string id)
+    {
         var hub = _peer.GetRequiredService<IDistributionEventHubService>();
         try
         {
             await TestHelpers.WaitForConditionAsync(async () =>
             {
-                await hub.PublishAsync(new RecoveryBroadcast { Id = "deleted" }, TestContext.Current.CancellationToken);
-                return _received.Count("broadcast", "deleted") > 0;
-            }, WolverineMessagingHost.ExclusiveQueueFallbackInterval + Patience, TimeSpan.FromSeconds(2));
+                await hub.PublishAsync(new RecoveryBroadcast { Id = id }, TestContext.Current.CancellationToken);
+                return _received.Count("broadcast", id) > 0;
+            }, Patience, TimeSpan.FromSeconds(2));
         }
         catch (TimeoutException e)
         {
-            throw new TimeoutException($"No broadcast after the queue was deleted. Queues: {await _broker.ListQueuesAsync()} " +
+            throw new TimeoutException($"No broadcast {id}. Queues: {await _broker.ListQueuesAsync()} " +
                                        $"Victim log: {_victimLog.Tail(30)}", e);
         }
-
-        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().Be(0,
-            "the fallback looked for the service queue after it was gone (404), never while it was there");
-        await AssertOneConsumerPerQueueAsync();
     }
 
     private async Task<List<string>> QueuesOfTheVictimProcessAsync() => (await _broker.ListQueueFlagsAsync())
@@ -498,7 +667,7 @@ public class EndpointRecoveryTests : IAsyncLifetime
                 new RecoveryCommand { Id = id }, TestContext.Current.CancellationToken, TimeSpan.FromSeconds(20));
 
     private async Task<ServiceProvider> StartAsync(string name, string user, string password, ILoggerProvider? log,
-        Action<IDistributionEventHubConfiguration> register)
+        Action<IDistributionEventHubConfiguration> register, TimeSpan? supervisorPause = null)
     {
         var services = new ServiceCollection();
         services.AddLogging(b =>
@@ -524,6 +693,10 @@ public class EndpointRecoveryTests : IAsyncLifetime
             config.AutomaticallyStartBusDuringStartup = false;
             register(config);
         });
+        if (supervisorPause is { } pause)
+        {
+            services.Configure<BrokerTransportOptions>(o => o.SupervisorPause = pause);
+        }
 
         var provider = services.BuildServiceProvider();
         await provider.GetRequiredService<IEventHubControl>().StartAsync(TestContext.Current.CancellationToken);

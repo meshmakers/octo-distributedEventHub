@@ -64,7 +64,7 @@ public class EventInteropTests(RabbitMqFixture rabbitMq)
         var prefix = NewPrefix();
         var ledger = new InteropLedger();
         await using var consumer = await MassTransitReplica.StartAsync(rabbitMq, prefix, "Consumer", ledger);
-        consumer.ConnectTopicConsumer("interop-topic", "tenant.#", ledger);
+        await consumer.ConnectTopicConsumerAsync("interop-topic", "tenant.#", ledger);
         await using var producer = await EventHubInstance.StartAsync(rabbitMq, prefix, "Producer", ledger,
             consume: false);
         await Task.Delay(1000, TestContext.Current.CancellationToken);

@@ -73,6 +73,17 @@ until a release assigns the version.
   Wolverine's `RabbitMqTransport.ReconnectAttempts` grew) and every 5 minutes as a fallback; non-exclusive queues are
   looked for every round as before (`EndpointRecoveryTests`).
 
+- **AB#11853** — The event host no longer writes `resource_locked` to the broker log at all. Since AB#11783 the supervisor
+  still looked for lost exclusive queues with a passive declare from its probe connection every 5 minutes and in the 3
+  rounds after a lost connection: one `resource_locked` broker error per exclusive queue and instance (96 per hour on a
+  cluster with 8 services). The supervisor now never probes an exclusive queue. It reads the loss from the queue's own
+  listener instead: when Wolverine's public endpoint health (`CollectEndpointHealth`) reports the listener as not
+  connected in 2 rounds in a row while the broker is reachable, the endpoint is restarted and declares its queue again.
+  A queue deleted at the broker while every connection stays up is back within about 15 s instead of 5 minutes.
+  Non-exclusive queues are looked for every round as before. If the endpoint health cannot be read in a round, that
+  round falls back to the passive declare for the exclusive queues and logs a warning, so a lost listener is never left
+  unnoticed (`EndpointRecoveryTests`).
+
 ### Known limitations
 
 - Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.
@@ -81,9 +92,10 @@ until a release assigns the version.
 - Wolverine's analyzer and source generator are kept out of consuming projects through `buildTransitive` removal; a project
   that needs them adds the package itself.
 - `Fault<T>` messages are no longer published for events.
-- An exclusive event queue deleted at the broker while every connection stays up (an operator, a policy) is declared
-  again only by the 5-minute fallback: Wolverine reports the broker's consumer cancel through no public event (AB#11783).
-  The fallback and the rounds after a lost connection each cost one `resource_locked` broker log line per exclusive queue
-  that is still there.
+- A lost exclusive event queue is found only through the connection state Wolverine reports for its listener
+  (`EndpointHealthSnapshot.ConnectionState`, AB#11853). A Wolverine version that reports `Unknown` there would leave such a
+  queue lost until the process restarts; `EndpointRecoveryTests` pins the behaviour of the referenced version.
+- A broadcast that reaches a process while it shuts down faults with `ObjectDisposedException` (the DI container is already
+  disposed), and a faulted per-instance queue leaves a durable `<queue>_error` queue and exchange behind (AB#11854).
 - Modbus and Dilos adapters are out of this migration.
 - The health check keeps its name `masstransit-bus` (Refinery Studio finds it by that title).

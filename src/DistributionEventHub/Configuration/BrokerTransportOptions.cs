@@ -26,4 +26,10 @@ internal sealed class BrokerTransportOptions
 
     /// <summary>Connect with TLS.</summary>
     public bool UseSsl { get; set; }
+
+    /// <summary>
+    ///     Pause between two rounds of the event host's supervisor while all is well (default 5 s, the
+    ///     <c>WolverineMessagingHost.InitialPause</c>). Not read from configuration; tests shorten it to run many rounds.
+    /// </summary>
+    public TimeSpan SupervisorPause { get; set; } = TimeSpan.FromSeconds(5);
 }

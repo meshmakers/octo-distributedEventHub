@@ -942,25 +942,42 @@ adapter's `MessageEndpointMonitor` do not judge it as an outage).
 ### Event queues that go away while the broker runs
 
 A queue that goes away with its connection (exclusive, auto-delete or not durable) is not declared again by Wolverine
-when its listening connection is lost and recovered. The supervisor of the event host looks for such queues with a
-passive declare from its probe connection (`octo-eventhub-topology`): a missing queue answers 404, and the endpoint is
-restarted, which declares queue and bindings again.
+when its listening connection is lost and recovered, or when the queue is deleted at the broker. The supervisor of the
+event host finds such queues and restarts their endpoint, which declares queue and bindings again.
 
-| Queue | Looked for | Why |
+| Queue | Found by | Why |
 |---|---|---|
-| non-exclusive (auto-delete or not durable) | every round (5 s) | the passive declare answers without a channel exception while the queue is there |
-| exclusive (the service queue of an instance, routed queues with a random name) | in the 3 rounds (`ExclusiveQueueCheckRounds`) after a lost or recovered connection, and every 5 minutes (`ExclusiveQueueFallbackInterval`) | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error (AB#11783) |
+| non-exclusive (auto-delete or not durable) | a passive declare from the probe connection (`octo-eventhub-topology`) every round (5 s): a missing queue answers 404 | the passive declare answers without a channel exception while the queue is there |
+| exclusive (the service queue of an instance, routed queues with a random name) | its own listener: when Wolverine's public endpoint health (`IEndpointCollection.CollectEndpointHealth()`) reports its listener as `Disconnected` or `Reconnecting` in 2 rounds in a row (`LostListenerRounds`) while the broker is reachable | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error (AB#11783). The supervisor therefore never probes an exclusive queue (AB#11853) |
 
-A lost or recovered connection is any of: the broker or the network closed the probe connection, it had to be opened
-again or recovered by itself, or Wolverine's public `RabbitMqTransport.ReconnectAttempts` grew. The exclusive queues stay
-exclusive: a non-exclusive service queue let the client's automatic recovery attach its old consumers next to the new
-one (3 consumers after a lost connection). A passive declare on Wolverine's own listening connection would answer
-without a channel exception, but that connection, its channels and the broker's consumer cancel (`basic.cancel`) are
-internal to Wolverine; the event hub does not read Wolverine's log texts. So a queue deleted at the broker while every
-connection stays up is found by the fallback, within 5 minutes
-(`EndpointRecoveryTests.ServiceQueueDeletedWhileConnectionsStayUp_BroadcastsArriveAgain`).
-`EndpointRecoveryTests.SupervisorProbe_QueuesOfTheProcess_NoChannelExceptionAndGoneWithTheProcess` pins that the
-steady state writes no `resource_locked` to the broker log.
+A listener whose exclusive queue is gone cannot consume again: after the broker's consumer cancel (`basic.cancel`, the
+queue was deleted) or a reconnect, Wolverine keeps rebuilding its channel, and its `ConnectionState` stays off
+`Connected` until it consumes. Two rounds keep a rebuild that succeeds within one round from causing a restart; a
+listener that reports no state (`Unknown`) is left alone. The exclusive queues stay exclusive: a non-exclusive service
+queue let the client's automatic recovery attach its old consumers next to the new one (3 consumers after a lost
+connection).
+
+When the endpoint health cannot be read in a round (`CollectEndpointHealth()` throws), that round falls back to a
+passive declare of the exclusive queues from the probe connection. A RESOURCE_LOCKED answer means the queue is there; a
+missing queue (404) is declared again at once. The first failure of a streak is logged as a warning. The broker logs the
+locked answers of such rounds as errors, which is accepted for this rare case so that a lost listener is never left
+unnoticed. The counters of the listener check are left as they are in such a round.
+
+The round pause is `BrokerTransportOptions.SupervisorPause` (default 5 s, not read from configuration; tests shorten it).
+
+Tests (`EndpointRecoveryTests`):
+
+- `ServiceQueueDeletedWhileConnectionsStayUp_RestartedWithinTwoRoundsAndBroadcastsArriveAgain`: the deleted service queue
+  is declared again within 2 rounds plus the round that sees it, and broadcasts arrive again.
+- `ExclusiveQueueLostWithItsConnection_DeclaredAgainAndConsumedWithoutResourceLocked`: every connection of the process is
+  closed at the broker; afterwards each queue has one consumer and the messages arrive.
+- `SteadyState_MoreRoundsThanTheOldFallbackInterval_NoExclusiveProbeAndNoResourceLocked`: with a 100 ms round pause, 180
+  rounds (three times the 60 rounds the old 5-minute fallback held) send no passive declare of an exclusive queue and the
+  broker log has no `resource_locked`.
+- `SupervisorProbe_QueuesOfTheProcess_NoChannelExceptionAndGoneWithTheProcess`: the steady state at the default pause.
+- `EndpointHealthUnreadable_ExclusiveQueueFoundByTheFallbackProbeAndDeclaredAgain`: the endpoint health read throws in
+  every round. The supervisor logs a warning, probes the exclusive queues instead, declares a deleted service queue
+  again, and broadcasts arrive again.
 
 ### Command endpoints (command consumer host)
 

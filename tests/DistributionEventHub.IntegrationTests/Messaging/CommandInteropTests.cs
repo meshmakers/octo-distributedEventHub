@@ -178,7 +178,7 @@ public class CommandInteropTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     {
         var commandName = NewCommandName();
         var mt = await StartReplicaAsync("Responder", false);
-        mt.RespondToCommand<MethodTestRequest, MethodTestResponse>(commandName,
+        await mt.RespondToCommandAsync<MethodTestRequest, MethodTestResponse>(commandName,
             message => Task.FromResult(new MethodTestResponse { Value = message.Value + "-pong", Instance = "mt" }),
             shared);
         var hub = await StartHubAsync("Requester");
@@ -196,7 +196,7 @@ public class CommandInteropTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     {
         var commandName = NewCommandName();
         var mt = await StartReplicaAsync("Responder", false);
-        mt.RespondToCommand<MethodTestRequest, MethodTestResponse>(commandName,
+        await mt.RespondToCommandAsync<MethodTestRequest, MethodTestResponse>(commandName,
             _ => throw new InvalidOperationException("scripted command failure"), shared);
         var hub = await StartHubAsync("Requester");
 
@@ -213,7 +213,7 @@ public class CommandInteropTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     {
         var commandName = NewCommandName();
         var mt = await StartReplicaAsync("Responder", false);
-        mt.RespondToCommand<MethodTestRequest, MethodTestResponse>(commandName, async _ =>
+        await mt.RespondToCommandAsync<MethodTestRequest, MethodTestResponse>(commandName, async _ =>
         {
             await Task.Delay(TimeSpan.FromSeconds(6));
             return new MethodTestResponse { Value = "late", Instance = "mt" };
@@ -279,7 +279,7 @@ public class CommandInteropTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
     {
         var commandName = NewCommandName();
         var mt = await StartReplicaAsync("Responder", false);
-        mt.RespondToCommand<MethodTestRequest, InteropEnvelope<InteropPayload>>(commandName,
+        await mt.RespondToCommandAsync<MethodTestRequest, InteropEnvelope<InteropPayload>>(commandName,
             message => Task.FromResult(new InteropEnvelope<InteropPayload>
             {
                 Payload = new InteropPayload { Value = message.Value + "-pong" }, Instance = "mt"
