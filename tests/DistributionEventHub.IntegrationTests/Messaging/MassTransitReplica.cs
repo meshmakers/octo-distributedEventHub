@@ -181,12 +181,14 @@ public sealed class MassTransitReplica : IAsyncDisposable
     }
 
     /// <summary>Like <c>IEventHubControl.RegisterRoutedEventConsumer(exchange, routingKey, handler)</c> of the earlier versions.</summary>
-    public void ConnectTopicConsumer(string exchangeName, string routingKey, InteropLedger ledger)
+    /// <remarks>Returns once MassTransit reports the endpoint ready (queue declared and bound), so a message sent
+    ///     right afterwards is not dropped by an exchange without a binding.</remarks>
+    public async Task ConnectTopicConsumerAsync(string exchangeName, string routingKey, InteropLedger ledger)
     {
         var prefixedExchange = CacheCommon.ApplyInstancePrefix(_prefix, exchangeName);
         var queueName = $"{prefixedExchange}-{routingKey.Replace(".", "-").Replace("#", "_").Replace("*", "_")}-" +
                         Guid.NewGuid().ToString("N");
-        _handles.Add(_bus.ConnectReceiveEndpoint(queueName, e =>
+        var handle = _bus.ConnectReceiveEndpoint(queueName, e =>
         {
             e.ConfigureConsumeTopology = false;
             if (e is IRabbitMqReceiveEndpointConfigurator rabbit)
@@ -205,7 +207,9 @@ public sealed class MassTransitReplica : IAsyncDisposable
                 ledger.Add("mt", nameof(InteropTopic), context.Message.Id);
                 return Task.CompletedTask;
             });
-        }));
+        });
+        _handles.Add(handle);
+        await handle.Ready;
     }
 
 
@@ -214,11 +218,13 @@ public sealed class MassTransitReplica : IAsyncDisposable
     ///     queue (non-durable, auto-delete) or the shared one (durable, auto-delete, bound to the durable
     ///     <c>::send</c> exchange).
     /// </summary>
-    public void RespondToCommand<TRequest, TResponse>(string commandName, Func<TRequest, Task<TResponse>> handler,
+    /// <remarks>Returns once MassTransit reports the endpoint ready (queue declared and bound to the shared
+    ///     <c>::send</c> exchange), so a request sent right afterwards is not dropped (AB#11853).</remarks>
+    public async Task RespondToCommandAsync<TRequest, TResponse>(string commandName, Func<TRequest, Task<TResponse>> handler,
         bool shared) where TRequest : class where TResponse : class
     {
         var prefixedName = CacheCommon.ApplyInstancePrefix(_prefix, commandName);
-        _handles.Add(_bus.ConnectReceiveEndpoint(prefixedName, e =>
+        var handle = _bus.ConnectReceiveEndpoint(prefixedName, e =>
         {
             if (e is IRabbitMqReceiveEndpointConfigurator rabbit)
             {
@@ -238,7 +244,9 @@ public sealed class MassTransitReplica : IAsyncDisposable
             }
 
             e.Handler<TRequest>(async context => await context.RespondAsync(await handler(context.Message)));
-        }));
+        });
+        _handles.Add(handle);
+        await handle.Ready;
     }
 
     /// <summary>A request as <c>GetCommandResponseAsync</c> of the earlier versions sent it (MassTransit request client).</summary>

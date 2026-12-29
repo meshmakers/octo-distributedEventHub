@@ -20,7 +20,7 @@ public class EventTopologyAndRetryTests(RabbitMqFixture rabbitMq)
         var newPrefix = $"topo-new-{Guid.NewGuid():N}";
         var ledger = new InteropLedger();
         await using var old = await MassTransitReplica.StartAsync(rabbitMq, oldPrefix, "Svc", ledger);
-        old.ConnectTopicConsumer("interop-topic", "tenant.#", ledger);
+        await old.ConnectTopicConsumerAsync("interop-topic", "tenant.#", ledger);
         await using var current = await EventHubInstance.StartAsync(rabbitMq, newPrefix, "Svc", ledger);
         await using var topic = current.ConnectTopicConsumer("interop-topic", "tenant.#", ledger);
         await Task.Delay(2000, TestContext.Current.CancellationToken);

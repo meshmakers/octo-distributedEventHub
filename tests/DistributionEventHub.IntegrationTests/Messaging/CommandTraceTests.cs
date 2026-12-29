@@ -208,7 +208,7 @@ public class CommandTraceTests(RabbitMqFixture rabbitMq) : IAsyncLifetime
         var commandName = NewCommandName();
         Activity? atEntry = null;
         var mt = await StartReplicaAsync("Responder", false);
-        mt.RespondToCommand<MethodTestRequest, MethodTestResponse>(commandName, message =>
+        await mt.RespondToCommandAsync<MethodTestRequest, MethodTestResponse>(commandName, message =>
         {
             atEntry = Activity.Current;
             return Task.FromResult(new MethodTestResponse { Value = message.Value + "-pong", Instance = "mt" });
