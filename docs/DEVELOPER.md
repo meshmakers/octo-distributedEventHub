@@ -957,6 +957,12 @@ listener that reports no state (`Unknown`) is left alone. The exclusive queues s
 queue let the client's automatic recovery attach its old consumers next to the new one (3 consumers after a lost
 connection).
 
+When the endpoint health cannot be read in a round (`CollectEndpointHealth()` throws), that round falls back to a
+passive declare of the exclusive queues from the probe connection. A RESOURCE_LOCKED answer means the queue is there; a
+missing queue (404) is declared again at once. The first failure of a streak is logged as a warning. The broker logs the
+locked answers of such rounds as errors, which is accepted for this rare case so that a lost listener is never left
+unnoticed. The counters of the listener check are left as they are in such a round.
+
 The round pause is `BrokerTransportOptions.SupervisorPause` (default 5 s, not read from configuration; tests shorten it).
 
 Tests (`EndpointRecoveryTests`):
@@ -969,6 +975,9 @@ Tests (`EndpointRecoveryTests`):
   rounds (three times the 60 rounds the old 5-minute fallback held) send no passive declare of an exclusive queue and the
   broker log has no `resource_locked`.
 - `SupervisorProbe_QueuesOfTheProcess_NoChannelExceptionAndGoneWithTheProcess`: the steady state at the default pause.
+- `EndpointHealthUnreadable_ExclusiveQueueFoundByTheFallbackProbeAndDeclaredAgain`: the endpoint health read throws in
+  every round. The supervisor logs a warning, probes the exclusive queues instead, declares a deleted service queue
+  again, and broadcasts arrive again.
 
 ### Command endpoints (command consumer host)
 

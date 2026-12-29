@@ -80,7 +80,9 @@ until a release assigns the version.
   listener instead: when Wolverine's public endpoint health (`CollectEndpointHealth`) reports the listener as not
   connected in 2 rounds in a row while the broker is reachable, the endpoint is restarted and declares its queue again.
   A queue deleted at the broker while every connection stays up is back within about 15 s instead of 5 minutes.
-  Non-exclusive queues are looked for every round as before (`EndpointRecoveryTests`).
+  Non-exclusive queues are looked for every round as before. If the endpoint health cannot be read in a round, that
+  round falls back to the passive declare for the exclusive queues and logs a warning, so a lost listener is never left
+  unnoticed (`EndpointRecoveryTests`).
 
 ### Known limitations
 

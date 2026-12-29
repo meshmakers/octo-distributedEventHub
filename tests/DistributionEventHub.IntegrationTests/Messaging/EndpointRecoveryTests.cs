@@ -413,6 +413,48 @@ public class EndpointRecoveryTests : IAsyncLifetime
     }
 
     /// <summary>
+    ///     AB#11853: Wolverine's endpoint health cannot be read (the read throws in every round). The supervisor must not
+    ///     take that as "every listener consumes": it logs one warning for the streak, falls back to the passive declare for
+    ///     the exclusive queues, declares a deleted service queue again, and the broadcasts arrive again. The broker logs
+    ///     RESOURCE_LOCKED for these fallback probes, which is the accepted cost of this rare case.
+    /// </summary>
+    [Fact]
+    public async Task EndpointHealthUnreadable_ExclusiveQueueFoundByTheFallbackProbeAndDeclaredAgain()
+    {
+        await AssertEverythingArrivesOnceAsync("before");
+        var host = _victim.GetRequiredService<WolverineMessagingHost>();
+        host.BeforeEndpointHealthRead = () => throw new InvalidOperationException("endpoint health unreadable (test)");
+        var probesBefore = host.ExclusiveQueueProbes;
+
+        await TestHelpers.WaitForCondition(() => host.ExclusiveQueueProbes > probesBefore,
+            WolverineMessagingHost.InitialPause * 2 + TimeSpan.FromSeconds(10));
+        var serviceQueue = (await QueuesOfTheVictimProcessAsync()).Single().Split('\t')[0];
+        var restartsBefore = host.LostListenerRestarts;
+
+        await _broker.DeleteQueueAsync(serviceQueue);
+
+        var bound = WolverineMessagingHost.InitialPause * 2 + TimeSpan.FromSeconds(10);
+        try
+        {
+            await TestHelpers.WaitForCondition(() => host.LostListenerRestarts > restartsBefore, bound);
+        }
+        catch (TimeoutException e)
+        {
+            throw new TimeoutException($"The deleted queue was not declared again within {bound} while the endpoint " +
+                                       $"health was unreadable. Queues: {await _broker.ListQueuesAsync()} " +
+                                       $"Victim log: {_victimLog.Tail(30)}", e);
+        }
+
+        await AssertBroadcastArrivesAsync("unreadable");
+        _victimLog.Count("The exclusive queue ").Should().BeGreaterThan(0, "the fallback probe found the loss");
+        _victimLog.Count("Could not read the state of the receive endpoints; probing").Should().Be(1,
+            "the failed health read is a warning once per streak, not once per round");
+        (await _broker.CountInBrokerLogAsync("resource_locked")).Should().BeGreaterThan(0,
+            "the fallback really probed the exclusive queue from the probe connection");
+        await AssertOneConsumerPerQueueAsync();
+    }
+
+    /// <summary>
     ///     AB#11853: a process whose supervisor runs many more rounds than the old 5-minute fallback of AB#11783 held
     ///     (60 rounds at the default pause), with a short <see cref="BrokerTransportOptions.SupervisorPause" />. Its
     ///     exclusive queues (service queue, routed queue with a random name) are never probed from the probe connection,

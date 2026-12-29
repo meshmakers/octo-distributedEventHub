@@ -471,6 +471,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private int _exclusiveQueueProbes;
     private int _lostListenerRestarts;
     private int _supervisorRounds;
+    private bool _endpointHealthFailing;
 
     /// <summary>How many passive declares of exclusive queues the probe connection sent so far (for the tests).</summary>
     internal int ExclusiveQueueProbes => Volatile.Read(ref _exclusiveQueueProbes);
@@ -480,6 +481,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     /// <summary>How many receive endpoints the supervisor restarted because their listener stopped consuming (for the tests).</summary>
     internal int LostListenerRestarts => Volatile.Read(ref _lostListenerRestarts);
+
+    /// <summary>Runs inside every read of the endpoint health; a test sets it to throw to force the fallback probe.</summary>
+    internal Action? BeforeEndpointHealthRead { get; set; }
 
     /// <summary>
     ///     The supervisor's round probe: reuses one connection of its own for every round instead of a login per round. An
@@ -1061,6 +1065,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///     logs as an error while the queue is there (AB#11783, AB#11853). Its loss is read from its own listener instead:
     ///     a listener whose queue is gone cannot consume again and reports its channel as not connected (it keeps
     ///     rebuilding it); after <see cref="LostListenerRounds" /> such rounds the endpoint is restarted.
+    ///     When the endpoint health cannot be read in a round, that round falls back to the passive declare for the
+    ///     exclusive queues too (AB#11853): a RESOURCE_LOCKED answer means the queue is there, a missing queue is declared
+    ///     again. The broker logs the locked answers as errors, but a lost listener is never left unnoticed.
     /// </summary>
     private async Task RestartLostQueuesAsync(CancellationToken cancellationToken)
     {
@@ -1073,12 +1080,26 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 .ToArray();
         }
 
-        var notConsuming = volatileQueues.Any(r => r.Spec.Exclusive) ? ListenersNotConsuming() : [];
+        HashSet<Uri>? notConsuming = volatileQueues.Any(r => r.Spec.Exclusive) ? ListenersNotConsuming() : [];
         foreach (var registration in volatileQueues)
         {
-            if (registration.Spec.Exclusive)
+            if (registration.Spec.Exclusive && notConsuming == null)
             {
-                if (!notConsuming.Contains(registration.Endpoint!.Uri))
+                // The endpoint health could not be read this round: look for the queue with the probe instead.
+                // The counter is left as it is, so a streak seen before resumes once the health is readable again.
+                if (await QueueExistsAsync(registration.Spec.QueueName, cancellationToken).ConfigureAwait(false) != false)
+                {
+                    continue;
+                }
+
+                _logger.LogWarning(
+                    "The exclusive queue {Queue} is gone while the broker runs (found by the fallback probe); declaring it again",
+                    registration.Spec.QueueName);
+                Interlocked.Increment(ref _lostListenerRestarts);
+            }
+            else if (registration.Spec.Exclusive)
+            {
+                if (!notConsuming!.Contains(registration.Endpoint!.Uri))
                 {
                     registration.NotConsumingRounds = 0;
                     continue;
@@ -1123,8 +1144,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// <summary>
     ///     The listeners whose transport channel does not consume right now (Disconnected or Reconnecting), from
     ///     Wolverine's public endpoint health. A listener that reports no connection state (Unknown) is left alone.
+    ///     Null when the health cannot be read: the caller then probes the exclusive queues for that round.
     /// </summary>
-    private HashSet<Uri> ListenersNotConsuming()
+    private HashSet<Uri>? ListenersNotConsuming()
     {
         var runtime = _runtime;
         if (runtime == null)
@@ -1134,17 +1156,30 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
         try
         {
-            return runtime.Endpoints.CollectEndpointHealth()
+            BeforeEndpointHealthRead?.Invoke();
+            var notConsuming = runtime.Endpoints.CollectEndpointHealth()
                 .Where(h => h.Direction == EndpointDirection.Listening &&
                             h.ConnectionState is TransportConnectionState.Disconnected
                                 or TransportConnectionState.Reconnecting)
                 .Select(h => h.Uri)
                 .ToHashSet();
+            _endpointHealthFailing = false;
+            return notConsuming;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            _logger.LogDebug(e, "Could not read the state of the receive endpoints");
-            return [];
+            if (!_endpointHealthFailing)
+            {
+                _endpointHealthFailing = true;
+                _logger.LogWarning(e,
+                    "Could not read the state of the receive endpoints; probing the exclusive queues instead until it can be read again");
+            }
+            else
+            {
+                _logger.LogDebug(e, "Could not read the state of the receive endpoints");
+            }
+
+            return null;
         }
     }
 
