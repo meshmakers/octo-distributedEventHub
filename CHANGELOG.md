@@ -115,6 +115,9 @@ until a release assigns the version.
   - A queue registered twice without a stop belongs to the last registration for good; the earlier one neither starts
     again nor counts for the health check.
   - Tests: `EndpointReconnectTests`, `EndpointRecoveryTests`.
+  - An endpoint whose start failed (connection just lost, consumer refused) left its listener registered with the
+    connection, and every such listener consumed again after the recovery, with the old handler. The listeners of failed
+    starts are disposed now (`WolverineListenerTracker`, `FailedStartTests`).
 - **AB#11877** — Messages of one event queue run in parallel again, up to `ConcurrentMessageLimit`. Since AB#11755 each
   queue handled one message at a time, whatever the options said. The default is that of MassTransit 8.5.12:
   `max(processor count × 2, 16)` messages at once. The broker pushes no more messages than are handled at once, so none

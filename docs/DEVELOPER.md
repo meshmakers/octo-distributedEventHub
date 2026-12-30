@@ -1018,6 +1018,31 @@ Tests (`EndpointRecoveryTests`):
   every round. The supervisor logs a warning, probes the exclusive queues instead, declares a deleted service queue
   again, and broadcasts arrive again.
 
+### Listeners of a failed start
+
+The start of an endpoint can fail after Wolverine created its listener: the listening connection was just lost, or the
+broker refuses the consumer. Wolverine registers a listener with its connection in the constructor and does not dispose it
+when the start fails. Nobody gets a reference to it, but the next recovery of the connection brings it back, with the
+handler of its registration: every failed start left one more consumer on the queue. The public API does not hand out such a listener.
+
+`WolverineListenerTracker` finds it: it is the logger factory of the Wolverine host and takes the listener from the log
+entries in which Wolverine passes it as a value. After a failed start every listener of the queue whose start did not
+succeed is disposed, before the next start. This works at every configured log level; the real loggers get only what their
+level allows.
+
+**On an upgrade of Wolverine** check this against its source. Read in WolverineFx.RabbitMQ **7.4.2**: `RabbitMqChannelAgent`
+(category `Wolverine.RabbitMQ.Internal.RabbitMqListener`) logs `Opened a new channel for Wolverine endpoint {Endpoint}` or
+`Error trying to start a new Rabbit MQ channel for {Endpoint}` with the listener itself as `Endpoint`. Text and name do not
+matter, only that the listener is a value of an entry of a `Wolverine.RabbitMQ` category. If Wolverine disposes the listener
+of a failed start by itself, the class can go. `FailedStartTests` fails when neither holds.
+
+When the listener of a failed start is not found, the host logs a warning (`The listener of the failed start of {Queue} was
+not found`), does not start that queue again on this Wolverine host, and the supervisor replaces the whole host: at once the
+first time, then with a pause of 1 minute that doubles up to 30 minutes. A replacement interrupts every event queue of the
+process for a moment; a message whose handler runs longer than about 45 s from then on may be delivered again.
+
+Tests: `FailedStartTests` (consumers counted at the broker), `WolverineListenerTrackerTests`.
+
 ### Command endpoints (command consumer host)
 
 Command consumers (`AddCommandConsumer`, `RegisterCommandConsumer`) do not run on MassTransit any more (AB#11755): the

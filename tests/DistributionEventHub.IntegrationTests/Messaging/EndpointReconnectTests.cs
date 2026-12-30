@@ -483,9 +483,11 @@ public class EndpointReconnectTests(RabbitMqFixture rabbitMq)
         messaging.Problem.Should().BeNull();
     }
 
-    /// <summary>A handler that never ends does not keep the hub from stopping.</summary>
-    [Fact]
-    public async Task HandlerThatNeverEnds_TheHubStopsAllTheSame()
+    /// <summary>A handler that never ends, of a stopped or of the current registration, does not keep the hub from stopping.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandlerThatNeverEnds_TheHubStopsAllTheSame(bool registrationStopped)
     {
         var host = await StartHostAsync();
         host.Provider.GetRequiredService<WolverineMessagingHost>().EndpointStopTimeout = TimeSpan.FromSeconds(3);
@@ -496,13 +498,17 @@ public class EndpointReconnectTests(RabbitMqFixture rabbitMq)
             await first.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
             await SendAsync(host, Registration.ExplicitQueue, 1);
             await TestHelpers.WaitForCondition(() => hung.Running == 1, TimeSpan.FromSeconds(20));
-            await first.DisposeAsync();
-            var received = new ConcurrentQueue<string>();
-            await RegisterAsync(host, Registration.ExplicitQueue, "second", received);
-            await SendAndWaitAsync(host, Registration.ExplicitQueue, 2, received);
+            if (registrationStopped)
+            {
+                await first.DisposeAsync();
+                var received = new ConcurrentQueue<string>();
+                await RegisterAsync(host, Registration.ExplicitQueue, "second", received);
+                await SendAndWaitAsync(host, Registration.ExplicitQueue, 2, received);
+            }
 
+            // 30 s for the running handlers, 15 s for the end of the host, and a margin.
             await host.Control.StopAsync(TestContext.Current.CancellationToken)
-                .WaitAsync(TimeSpan.FromSeconds(90), TestContext.Current.CancellationToken);
+                .WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
         }
         finally
         {

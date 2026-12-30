@@ -156,6 +156,52 @@ public class FailedStartTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    ///     The listener of a failed start is not found (as after an upgrade of Wolverine that logs differently): the event host
+    ///     is replaced, but not again with every failed start. Another queue goes on, and its long run is handled once.
+    /// </summary>
+    [Fact]
+    public async Task ListenerOfAFailedStartNotFound_TheHostIsReplacedWithAPause_AndOneConsumerIsLeft()
+    {
+        var victim = await StartVictimAsync(configure: host => host.TrackListeners = false);
+        var messaging = victim.GetRequiredService<WolverineMessagingHost>();
+        var longRuns = 0;
+        await using var other = victim.GetRequiredService<IEventHubControl>().RegisterRoutedEventConsumer<Tick>(OtherQueue,
+            async tick =>
+            {
+                if (tick.Sequence == 1)
+                {
+                    Interlocked.Increment(ref longRuns);
+                    await Task.Delay(TimeSpan.FromSeconds(15));
+                }
+
+                _received.Enqueue($"other:{tick.Sequence}");
+            });
+        await other.WaitUntilReadyAsync(Token).WaitAsync(Patience, Token);
+        EndpointHandle handle;
+        await using (await ConsumeExclusivelyAsync(Queue))
+        {
+            await SendAsync(OtherQueue);
+            await TestHelpers.WaitForCondition(() => Volatile.Read(ref longRuns) == 1, Patience);
+            handle = Register(victim, "first");
+            await TestHelpers.WaitForCondition(() => messaging.HostReplacements == 1, Patience);
+            await WaitForAsync([1]);
+            await Task.Delay(TimeSpan.FromSeconds(20), Token);
+
+            messaging.HostReplacements.Should().Be(1, "the queue still fails, but the next replacement waits");
+            messaging.Problem.Should().Contain(Queue).And.NotContain(OtherQueue);
+            await SendAndExpectAsync("other", 10, queue: OtherQueue);
+        }
+
+        await handle.WaitUntilReadyAsync(Token).WaitAsync(Patience, Token);
+        await WaitUntilHealthyAsync(victim);
+        messaging.HostReplacements.Should().Be(2);
+        await SendAndExpectAsync("first", 10);
+        await SendAndExpectAsync("other", 10, queue: OtherQueue);
+        (await ConsumersAsync(Queue), await ConsumersAsync(OtherQueue), longRuns).Should().Be((1, 1, 1));
+        await handle.DisposeAsync();
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         for (var seen = Volatile.Read(ref target); seen < value; seen = Volatile.Read(ref target))
