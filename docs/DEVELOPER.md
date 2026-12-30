@@ -1072,6 +1072,43 @@ services.AddDistributionEventHub(config =>
 });
 ```
 
+### Shutdown and error queues
+
+The hub ends with the service host, also in manual mode, where the service itself does not stop it.
+`AddDistributionEventHub` registers `EventHubShutdownService`, an `IHostedLifecycleService`:
+
+| Phase of the host | What the hub does |
+|-------------------|-------------------|
+| `StoppingAsync` | Marks the hub as stopping. |
+| `StopAsync` of the hosted services | Keeps running: messages sent now (for example the heartbeat's `CkMethodHandlerWithdrawn`) are sent and received. |
+| `StoppedAsync` | Stops the hub (`IEventHubControl.StopAsync`): the receive endpoints end while the container still exists. |
+| Container disposed | Nothing runs any more; a second stop does nothing. |
+
+So no handler runs into a disposed `IServiceProvider` during a graceful shutdown. Send everything a service sends on
+shutdown during `StopAsync`: a send after `StoppedAsync` starts the event host again for that send.
+
+**Fallback.** When the container is disposed without a host stop, a message can still reach a handler whose scope cannot be
+created. While the hub stops, a handler failure with an `ObjectDisposedException` in its exception chain (also inside an
+`AggregateException`) is not retried and not moved to the error queue: after a pause of 1 s the handler throws
+`ListenerShutdownException`, and Wolverine hands the message back to the broker (`RequeueIndefinitely`). A shared queue
+keeps it for the next instance; a per-instance queue goes away with the process. The requeue ends with the stop of the
+listeners. Outside a stop the same exception is a bug of the consumer and takes the normal path: three retries, then the
+error queue.
+
+**Error queues.** A message whose retries are used up goes to `<queue>_error` (exchange and queue of that name, bound):
+
+| Queue of the endpoint | Its error queue |
+|-----------------------|-----------------|
+| Durable and not exclusive (routed events shared by the replicas) | Durable, as before. |
+| Exclusive or not durable (the service queue of the instance, topic consumers with a random name) | Not durable, `x-expires` 24 h, auto-delete exchange. Declared again with every fault, which restarts the 24 h. |
+
+A per-instance error queue therefore disappears a day after the last fault of the process, or with a broker restart,
+without a cleanup. When a durable error queue of that name already exists (an earlier version), the message goes there.
+Leftover durable `*-octo::service::*-<guid>_error` queues of earlier versions are not removed by the hub.
+
+Tests: `ShutdownTests` (integration: host stop while broadcasts arrive, container disposed without a stop, shared queue
+keeps the message, per-instance error queue topology) and `ShutdownAndErrorQueueTests` (unit).
+
 ---
 
 ## IDistributedContext API

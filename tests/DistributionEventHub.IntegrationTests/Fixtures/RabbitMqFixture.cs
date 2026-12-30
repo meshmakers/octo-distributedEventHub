@@ -86,6 +86,20 @@ public class RabbitMqFixture : IAsyncLifetime
         return lines;
     }
 
+    /// <summary>The messages in <paramref name="queueName" /> (ready and unacknowledged), or null when it does not exist.</summary>
+    public async Task<long?> CountMessagesAsync(string queueName)
+    {
+        foreach (var row in await ListAsync("list_queues", "name", "messages"))
+        {
+            if (Text(row, "name") == queueName)
+            {
+                return long.Parse(Text(row, "messages"), System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
+        return null;
+    }
+
     private async Task<IReadOnlyList<System.Text.Json.JsonElement>> ListAsync(string command, params string[] columns)
     {
         var result = await _container.ExecAsync(["rabbitmqctl", command, "--formatter", "json", .. columns]);

@@ -126,6 +126,10 @@ public static class ServiceCollectionExtensions
             services.AddHostedService<EventHubHostedService>();
         }
 
+        // Stops the hub with the service host, after every hosted service stopped and before the container is disposed,
+        // also with the manual start: no handler runs into a disposed IServiceProvider during a shutdown.
+        services.AddHostedService<EventHubShutdownService>();
+
         return new DistributedEventHubBuilder(services);
     }
 }

@@ -84,6 +84,25 @@ until a release assigns the version.
   round falls back to the passive declare for the exclusive queues and logs a warning, so a lost listener is never left
   unnoticed (`EndpointRecoveryTests`).
 
+- **AB#11854** — A graceful shutdown no longer faults broadcasts with `ObjectDisposedException: IServiceProvider`, and a
+  per-instance queue no longer leaves a durable `<queue>_error` queue behind.
+  - Services with the manual start (common-services) never stopped the hub, so the Wolverine listeners kept receiving
+    until the container disposed them; a broadcast that arrived then (for example `CkMethodHandlerWithdrawn` during a
+    rollout) failed, was retried three times and moved to the error queue. `AddDistributionEventHub` now registers
+    `EventHubShutdownService` (an `IHostedLifecycleService`, in both start modes): `StoppingAsync` marks the hub as
+    stopping, `StoppedAsync` stops it after every hosted service stopped and before the container is disposed. Messages
+    sent while the hosted services stop (the heartbeat's withdrawal) are still sent and received.
+  - Fallback when the container is disposed anyway: while the hub stops, a handler failure with an
+    `ObjectDisposedException` in its exception chain is not retried and not moved to the error queue; the message goes back
+    to the broker (`ListenerShutdownException`, Wolverine `RequeueIndefinitely`, 1 s pause in the handler), so a shared
+    queue keeps it for the next instance. Outside a stop the same exception takes the normal retry and error-queue path.
+  - The error queue of a per-instance endpoint (exclusive or not durable: the service queue of the instance, topic
+    consumers) is not durable, has `x-expires` 24 h (declared again with every fault) and an auto-delete exchange; on a
+    durable queue of that name from an earlier version the message goes there. Durable shared queues keep their durable
+    error queues unchanged. Existing leftover `*_error` queues on the clusters are not removed by this change.
+  - Tests: `ShutdownTests` (host stop with broadcasts arriving, container disposed without a stop, shared queue keeps the
+    message, per-instance error queue topology), `ShutdownAndErrorQueueTests`.
+
 ### Known limitations
 
 - Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.
@@ -95,7 +114,7 @@ until a release assigns the version.
 - A lost exclusive event queue is found only through the connection state Wolverine reports for its listener
   (`EndpointHealthSnapshot.ConnectionState`, AB#11853). A Wolverine version that reports `Unknown` there would leave such a
   queue lost until the process restarts; `EndpointRecoveryTests` pins the behaviour of the referenced version.
-- A broadcast that reaches a process while it shuts down faults with `ObjectDisposedException` (the DI container is already
-  disposed), and a faulted per-instance queue leaves a durable `<queue>_error` queue and exchange behind (AB#11854).
+- A message sent after the hub stopped (by a hosted service whose `StoppedAsync` runs after `EventHubShutdownService`'s)
+  starts the event host again for that send (AB#11854); send everything during `StopAsync`.
 - Modbus and Dilos adapters are out of this migration.
 - The health check keeps its name `masstransit-bus` (Refinery Studio finds it by that title).
