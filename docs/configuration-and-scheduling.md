@@ -1,6 +1,6 @@
 ---
 description: Configuration pattern, instance prefix, Hangfire scheduler queue isolation and recurring-send time zones
-applies_to: src/**/Configuration/**, src/**/RecurringSchedulingOptions.cs, src/**/OctoRecurringSchedule.cs, tests/**/HangfireScheduler*.cs
+applies_to: ["src/**/Configuration/**", "src/**/RecurringSchedulingOptions.cs", "src/**/OctoRecurringSchedule.cs", "tests/**/HangfireScheduler*.cs"]
 ---
 
 Recurring sends (`ScheduleRecurringSendAsync` with `RecurringSchedulingOptions`) evaluate the cron in

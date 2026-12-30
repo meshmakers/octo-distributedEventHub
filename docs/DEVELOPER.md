@@ -1,6 +1,6 @@
 ---
 description: "Developer guide of the event hub: usage, topology, gotchas, command migration, broker permissions"
-applies_to: src/**
+applies_to: "src/**"
 ---
 # Developer Documentation - DistributionEventHub
 
@@ -984,7 +984,7 @@ event host finds such queues and restarts their endpoint, which declares queue a
 | Queue | Found by | Why |
 |---|---|---|
 | non-exclusive (auto-delete or not durable) | a passive declare from the probe connection (`octo-eventhub-topology`) every round (5 s): a missing queue answers 404 | the passive declare answers without a channel exception while the queue is there |
-| exclusive (the service queue of an instance, routed queues with a random name) | its own listener: when it reports its channel as `Disconnected` or `Reconnecting` (Wolverine's public `IReportConnectionState`) in 2 rounds in a row (`LostListenerRounds`) while the broker is reachable | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error (AB#11783). The supervisor therefore never probes an exclusive queue (AB#11853) |
+| exclusive (the service queue of an instance, routed queues with a random name) | its own listener: when it reports its channel as `Disconnected` or `Reconnecting` (Wolverine's public `IReportConnectionState`) in 2 rounds in a row (`LostListenerRounds`) while the broker is reachable | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error. The supervisor therefore never probes an exclusive queue |
 
 A listener whose exclusive queue is gone cannot consume again: after the broker's consumer cancel (`basic.cancel`, the
 queue was deleted) or a reconnect, Wolverine keeps rebuilding its channel, and its `ConnectionState` stays off

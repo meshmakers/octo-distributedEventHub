@@ -1,6 +1,6 @@
 ---
 description: "Test concept: the unit and integration test projects, their fixtures, categories, the adapter-user run and timing assertions under parallel load"
-applies_to: tests/**
+applies_to: "tests/**"
 ---
 # Test Concept - DistributionEventHub
 

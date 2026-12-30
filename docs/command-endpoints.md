@@ -1,6 +1,6 @@
 ---
 description: Shared command endpoints (CK methods), their opt-in overloads, and the restricted adapter broker user
-applies_to: src/**/Services/*Command*.cs, src/**/SharedCommandConsumerDefinition.cs, tests/**/Command*Tests.cs, tests/**/RestrictedAdapterUserTests.cs
+applies_to: ["src/**/Services/*Command*.cs", "tests/**/Command*Tests.cs", "tests/**/RestrictedAdapterUserTests.cs"]
 ---
 
 ### Shared Command Endpoints (CK methods)

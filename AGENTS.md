@@ -47,7 +47,7 @@ Versions are in the project files (`src/DistributionEventHub/DistributionEventHu
 | `src/**` | `docs/DEVELOPER.md` |
 | `tests/**` | `docs/TEST-CONCEPT.md` |
 | `src/**/Services/Legacy*.cs`, `src/**/EventHubControl.cs`, `src/**/BrokerConnectionFactory.cs`, `tests/**/Legacy*.cs` | `docs/command-consumers.md` |
-| `src/**/Services/*Command*.cs`, `src/**/SharedCommandConsumerDefinition.cs`, `tests/**/Command*Tests.cs`, `tests/**/RestrictedAdapterUserTests.cs` | `docs/command-endpoints.md` |
+| `src/**/Services/*Command*.cs`, `tests/**/Command*Tests.cs`, `tests/**/RestrictedAdapterUserTests.cs` | `docs/command-endpoints.md` |
 | `src/**/Configuration/**`, `src/**/RecurringSchedulingOptions.cs`, `src/**/OctoRecurringSchedule.cs`, `tests/**/HangfireScheduler*.cs` | `docs/configuration-and-scheduling.md` |
 <!-- <<< end generated: routing -->
 
