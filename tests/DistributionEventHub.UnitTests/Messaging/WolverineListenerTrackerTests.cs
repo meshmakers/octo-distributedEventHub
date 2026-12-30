@@ -75,10 +75,39 @@ public class WolverineListenerTrackerTests
         await listener.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
+    /// <summary>The broker is slow: the channel opens at the end of the watch, the consumer comes after its first end.</summary>
+    [Fact]
+    public async Task DisposedListenerThatConsumesLongAfterItOpenedAChannel_IsStopped()
+    {
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { })) { WatchTime = TimeSpan.FromSeconds(4) };
+        var listener = new FakeListener(Queue);
+        tracker.Ended(listener);
+        await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        Open(tracker, listener);
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        listener.Stopped.Task.IsCompleted.Should().BeFalse("it does not consume yet");
+
+        listener.ConnectionState = TransportConnectionState.Connected;
+
+        await listener.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>The cancel fails once: it is tried again.</summary>
+    [Fact]
+    public async Task DisposedListenerWhoseCancelFails_IsStoppedWithTheNextTry()
+    {
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { }));
+        var listener = new FakeListener(Queue) { FailedStops = 1, ConnectionState = TransportConnectionState.Connected };
+
+        tracker.Ended(listener);
+
+        await listener.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+
     [Fact]
     public async Task DisposedListenerThatOpensAChannelMuchLater_IsStopped()
     {
-        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { }));
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { })) { WatchTime = TimeSpan.FromSeconds(1) };
         var listener = new FakeListener(Queue);
         tracker.Ended(listener);
         await Task.Delay(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
@@ -97,6 +126,8 @@ public class WolverineListenerTrackerTests
     {
         public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public int FailedStops { get; set; }
+
         public Uri Address { get; } = address;
 
         public TransportConnectionState ConnectionState { get; set; } = TransportConnectionState.Disconnected;
@@ -109,6 +140,11 @@ public class WolverineListenerTrackerTests
 
         public ValueTask StopAsync()
         {
+            if (FailedStops-- > 0)
+            {
+                throw new InvalidOperationException("The channel is just closing");
+            }
+
             Stopped.TrySetResult();
             return ValueTask.CompletedTask;
         }

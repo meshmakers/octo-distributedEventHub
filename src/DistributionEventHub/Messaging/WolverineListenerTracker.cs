@@ -29,9 +29,6 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
 {
     private const string TrackedCategories = "Wolverine.RabbitMQ";
 
-    /// <summary>How long a disposed listener is watched for a consumer it still brings up (see <see cref="Ended" />).</summary>
-    private const int WatchRounds = 10;
-
     private static readonly TimeSpan WatchPause = TimeSpan.FromMilliseconds(200);
 
     private readonly Lock _lock = new();
@@ -43,7 +40,16 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
         public bool Ended { get; set; }
 
         public bool Watched { get; set; }
+
+        public long WatchedUntil { get; set; }
     }
+
+    /// <summary>
+    ///     How long a disposed listener is watched for a consumer it still brings up (see <see cref="Ended" />), from its
+    ///     disposal and again from every channel it opens. After it opened one it sends three requests until it consumes
+    ///     (passive declare, QoS, consume), and the RabbitMQ client gives up each of them after 20 s.
+    /// </summary>
+    internal TimeSpan WatchTime { get; init; } = TimeSpan.FromSeconds(65);
 
     /// <summary>Off: no listener is found, as after an upgrade of Wolverine that logs differently (for the tests).</summary>
     internal bool Enabled { get; init; } = true;
@@ -74,8 +80,8 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
 
     /// <summary>
     ///     This listener was disposed. Wolverine does not stop a rebuild that is just opening a channel at that moment: the
-    ///     disposed listener would consume with it. It is watched for a moment, and again whenever it opens a channel
-    ///     later, and its consumer is cancelled.
+    ///     disposed listener would consume with it. It is watched for <see cref="WatchTime" />, and that long again
+    ///     whenever it opens a channel, and its consumer is cancelled.
     /// </summary>
     public void Ended(IListener listener)
     {
@@ -114,6 +120,7 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
     /// <summary>Call it with <see cref="_lock" /> held.</summary>
     private void Watch(IListener listener, Mark mark)
     {
+        mark.WatchedUntil = Environment.TickCount64 + (long)WatchTime.TotalMilliseconds;
         if (!mark.Watched && listener is IReportConnectionState state)
         {
             mark.Watched = true;
@@ -123,30 +130,35 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
 
     private async Task WatchAsync(IListener listener, IReportConnectionState state, Mark mark)
     {
-        try
+        var stopped = false;
+        while (true)
         {
-            for (var round = 0; round < WatchRounds; round++)
+            lock (_lock)
+            {
+                // Decided under the lock: a channel opened now either extends this watch or starts the next one.
+                if (stopped || Environment.TickCount64 >= mark.WatchedUntil)
+                {
+                    mark.Watched = false;
+                    return;
+                }
+            }
+
+            try
             {
                 if (state.ConnectionState == TransportConnectionState.Connected)
                 {
                     await listener.StopAsync().ConfigureAwait(false);
-                    return;
+                    stopped = true;
+                    continue;
                 }
-
-                await Task.Delay(WatchPause).ConfigureAwait(false);
             }
-        }
-        catch (Exception e) when (e is not OutOfMemoryException)
-        {
-            inner.CreateLogger<WolverineListenerTracker>()
-                .LogDebug(e, "Cancelling the consumer of the disposed listener of {Queue} failed", listener.Address);
-        }
-        finally
-        {
-            lock (_lock)
+            catch (Exception e) when (e is not OutOfMemoryException)
             {
-                mark.Watched = false;
+                inner.CreateLogger<WolverineListenerTracker>()
+                    .LogDebug(e, "Cancelling the consumer of the disposed listener of {Queue} failed", listener.Address);
             }
+
+            await Task.Delay(WatchPause).ConfigureAwait(false);
         }
     }
 

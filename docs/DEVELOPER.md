@@ -1028,7 +1028,9 @@ handler of its registration: every failed start left one more consumer on the qu
 `WolverineListenerTracker` finds it: it is the logger factory of the Wolverine host and takes the listener from the log
 entries in which Wolverine passes it as a value. After a failed start every listener of the queue whose start did not
 succeed is disposed, before the next start. This works at every configured log level; the real loggers get only what their
-level allows.
+level allows. A disposed listener can still open a channel when a rebuild of it was running at that moment. It is watched
+for 65 s, and again from every channel it opens, and its consumer is cancelled within about 200 ms. Until then the old
+handler may take a message.
 
 **On an upgrade of Wolverine** check this against its source. Read in WolverineFx.RabbitMQ **7.4.2**: `RabbitMqChannelAgent`
 (category `Wolverine.RabbitMQ.Internal.RabbitMqListener`) logs `Opened a new channel for Wolverine endpoint {Endpoint}` or
