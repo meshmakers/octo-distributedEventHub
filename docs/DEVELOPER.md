@@ -226,6 +226,42 @@ public async Task SendProcessingJob(string dataId, string payload)
 
 ---
 
+#### How many messages run at once
+
+Broadcast and routed events of one queue are handled in parallel. `RoutedEventConsumerOptions` sets the limits of a
+consumer registered at runtime; every other event consumer has the defaults:
+
+| Option | Meaning | Default (`null`) |
+|---|---|---|
+| `PrefetchCount` | unacknowledged messages the broker pushes to this process | `max(processor count × 2, 16)`, at least the concurrency limit |
+| `ConcurrentMessageLimit` | messages handled at once | the prefetch count |
+
+The defaults are those of MassTransit 8.5.12 (`TransportConfiguration.DefaultTransportConfiguration`), which earlier
+versions of this library ran on. They depend on the machine; set both options when a consumer needs a fixed number. An
+explicit prefetch count bounds the concurrency, because the broker pushes no more messages than that.
+
+Parallel handling keeps no order: a consumer that needs one message after the other sets `ConcurrentMessageLimit = 1`
+(`LatestOnly` does). The limit holds per registration, so several processes on one queue each have their own. Both are
+settings of the consuming channel (`ConsumerDispatchConcurrency` and QoS), no queue arguments; they need no broker
+permission and apply to an existing queue (`ConsumptionLimits`).
+
+#### Registering a queue again
+
+An endpoint registered through `IEventHubControl` can be stopped (`EndpointHandle.DisposeAsync`) and registered again on
+the same queue in a running process, also with other options or another message type. Only the last registration counts:
+
+- `DisposeAsync` cancels the consumer. Messages that were not started go back to the queue and wait there for the next
+  registration.
+- Messages that are being handled finish in the old handler and are acknowledged once. `DisposeAsync` waits for them for
+  up to 30 s, and so does the start of the next registration of the queue.
+- A run that takes longer goes on in the background on its own channel, **beside** the new registration (also when that
+  one has a limit of 1), and is logged as a warning. It blocks neither the new registration nor other queues, and its
+  message is not delivered again when it ends. If its connection is lost before, the broker delivers the message again.
+- A queue that is registered again without a stop goes over to the last registration.
+
+Messages of another type that still wait in the queue are read as the type registered last; give another message type a
+queue of its own when messages may be left. Tests: `EndpointReconnectTests`, `ConsumptionLimitsTests`.
+
 ### 3. Command Client (Request/Response)
 
 Command clients enable synchronous RPC communication with timeout and retry mechanisms.
@@ -805,7 +841,7 @@ public class ScheduledJobService
 
 A recurring send is delivered into a **durable** queue. While its consumer is down, the ticks pile up,
 and a plain consumer then handles all of them at once — up to the default prefetch of the endpoint
-(processor count × 2) in parallel. For periodic work (cron pipeline triggers) a backlog of N ticks is
+(`max(processor count × 2, 16)`) in parallel. For periodic work (cron pipeline triggers) a backlog of N ticks is
 worth exactly one run. Register such consumers at runtime with `RoutedEventConsumerOptions.LatestOnly`:
 
 ```csharp
@@ -948,7 +984,7 @@ event host finds such queues and restarts their endpoint, which declares queue a
 | Queue | Found by | Why |
 |---|---|---|
 | non-exclusive (auto-delete or not durable) | a passive declare from the probe connection (`octo-eventhub-topology`) every round (5 s): a missing queue answers 404 | the passive declare answers without a channel exception while the queue is there |
-| exclusive (the service queue of an instance, routed queues with a random name) | its own listener: when Wolverine's public endpoint health (`IEndpointCollection.CollectEndpointHealth()`) reports its listener as `Disconnected` or `Reconnecting` in 2 rounds in a row (`LostListenerRounds`) while the broker is reachable | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error (AB#11783). The supervisor therefore never probes an exclusive queue (AB#11853) |
+| exclusive (the service queue of an instance, routed queues with a random name) | its own listener: when it reports its channel as `Disconnected` or `Reconnecting` (Wolverine's public `IReportConnectionState`) in 2 rounds in a row (`LostListenerRounds`) while the broker is reachable | an exclusive queue belongs to Wolverine's listening connection: a passive declare from any other connection is a RESOURCE_LOCKED (405) channel exception, which the broker logs as an error (AB#11783). The supervisor therefore never probes an exclusive queue (AB#11853) |
 
 A listener whose exclusive queue is gone cannot consume again: after the broker's consumer cancel (`basic.cancel`, the
 queue was deleted) or a reconnect, Wolverine keeps rebuilding its channel, and its `ConnectionState` stays off
@@ -957,7 +993,7 @@ listener that reports no state (`Unknown`) is left alone. The exclusive queues s
 queue let the client's automatic recovery attach its old consumers next to the new one (3 consumers after a lost
 connection).
 
-When the endpoint health cannot be read in a round (`CollectEndpointHealth()` throws), that round falls back to a
+When the state of the listeners cannot be read in a round (the read throws), that round falls back to a
 passive declare of the exclusive queues from the probe connection. A RESOURCE_LOCKED answer means the queue is there; a
 missing queue (404) is declared again at once. The first failure of a streak is logged as a warning. The broker logs the
 locked answers of such rounds as errors, which is accepted for this rare case so that a lost listener is never left
@@ -1086,6 +1122,10 @@ The hub ends with the service host, also in manual mode, where the service itsel
 
 So no handler runs into a disposed `IServiceProvider` during a graceful shutdown. Send everything a service sends on
 shutdown during `StopAsync`: a send after `StoppedAsync` starts the event host again for that send.
+
+The stop waits up to 30 s for the messages that are being handled. A handler that still runs then does not hold the stop
+for ever: the hub gives up on it at the latest 45 s later and logs a warning, and the broker delivers the message again
+once the connection is gone.
 
 **Fallback.** When the container is disposed without a host stop, a message can still reach a handler whose scope cannot be
 created. While the hub stops, a handler failure with an `ObjectDisposedException` in its exception chain (also inside an

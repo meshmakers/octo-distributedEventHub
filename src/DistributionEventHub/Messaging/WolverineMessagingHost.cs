@@ -87,6 +87,12 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     internal static readonly TimeSpan HostDrainTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    ///     How long the stop of a Wolverine host may take after its endpoints were drained. The RabbitMQ client closes a
+    ///     connection only when no handler of it runs any more, without a limit of its own.
+    /// </summary>
+    internal static readonly TimeSpan HostStopTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
     ///     How long the next registration of a queue waits for the messages the stopped endpoint is still handling.
     ///     After that it starts beside them, as under MassTransit. Tests shorten it.
     /// </summary>
@@ -261,6 +267,36 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         host.Services.GetRequiredService<IWolverineRuntime>().DurabilitySettings.DrainTimeout = HostDrainTimeout;
 
     /// <summary>
+    ///     Stops and disposes a host. It returns after <see cref="HostStopTimeout" /> at the latest: a handler that does
+    ///     not end must block neither the shutdown of the service nor the supervisor, which starts the next host.
+    /// </summary>
+    private async Task EndHostAsync(IHost host, CancellationToken cancellationToken)
+    {
+        var end = Task.Run(async () =>
+        {
+            try
+            {
+                await host.StopAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                host.Dispose();
+            }
+        }, CancellationToken.None);
+        try
+        {
+            await end.WaitAsync(HostStopTimeout, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!end.IsCompleted)
+        {
+            _logger.LogWarning(
+                "A handler still runs after the event host was stopped; the connections of the host close when it ends");
+            _ = end.ContinueWith(t => _logger.LogDebug(t.Exception, "The abandoned stop of the event host failed"),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
+    }
+
+    /// <summary>
     ///     Takes the listeners from the registrations, to be stopped with the host they belong to. Call it with
     ///     <see cref="_lock" /> held.
     /// </summary>
@@ -414,19 +450,12 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             _gate.Release();
         }
 
-        try
-        {
-            UseHostDrainTimeout(host);
-            // The messages that are being handled are finished and acknowledged before the connections close. As in
-            // Wolverine's own stop the drain timeout limits this wait, not the token.
-            await DrainAgentsAsync(agents).ConfigureAwait(false);
-            await host.StopAsync(cancellationToken.IsCancellationRequested ? CancellationToken.None : cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            host.Dispose();
-        }
+        UseHostDrainTimeout(host);
+        // The messages that are being handled are finished and acknowledged before the connections close. As in
+        // Wolverine's own stop the drain timeout limits this wait, not the token.
+        await DrainAgentsAsync(agents).ConfigureAwait(false);
+        await EndHostAsync(host, cancellationToken.IsCancellationRequested ? CancellationToken.None : cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1310,15 +1339,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 .ConfigureAwait(false);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
-            await host.StopAsync(timeout.Token).ConfigureAwait(false);
+            await EndHostAsync(host, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             _logger.LogDebug(e, "Stopping the event host after the refused login failed");
-        }
-        finally
-        {
-            host.Dispose();
         }
     }
 

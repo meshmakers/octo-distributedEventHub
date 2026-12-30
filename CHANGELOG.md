@@ -103,6 +103,21 @@ until a release assigns the version.
   - Tests: `ShutdownTests` (host stop with broadcasts arriving, container disposed without a stop, shared queue keeps the
     message, per-instance error queue topology), `ShutdownAndErrorQueueTests`.
 
+- **AB#11876** — An event queue that is stopped and registered again in a running process is served by its new handler and
+  options. Since AB#11755 the handler of the first registration kept getting every message until the hub stopped, because
+  Wolverine keeps one listening agent per queue and that agent caches its handler. Every registration now has an agent of
+  its own.
+  - Messages of another type than the queue had first were acknowledged without being handled, that is, lost: Wolverine
+    learned the message types of a queue only once. The hub now makes the type of every registration known.
+  - A run longer than 30 s at the stop of its endpoint keeps its channel until it ends and is acknowledged once, beside
+    the next registration of the queue. Before, the stop closed the channel under it, so the broker delivered the message
+    again.
+  - Tests: `EndpointReconnectTests`.
+- **AB#11877** — Messages of one event queue run in parallel again, up to `ConcurrentMessageLimit`. Since AB#11755 each
+  queue handled one message at a time, whatever the options said. The defaults are those of MassTransit 8.5.12: prefetch
+  count `max(processor count × 2, 16)`, concurrency equal to the prefetch count. Consumers with a limit of 1 and
+  `RoutedEventConsumerOptions.LatestOnly` stay serial (`EndpointReconnectTests`, `ConsumptionLimitsTests`).
+
 ### Known limitations
 
 - Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.
