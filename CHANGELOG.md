@@ -112,11 +112,14 @@ until a release assigns the version.
   - A run longer than 30 s at the stop of its endpoint keeps its channel until it ends and is acknowledged once, beside
     the next registration of the queue. Before, the stop closed the channel under it, so the broker delivered the message
     again.
-  - Tests: `EndpointReconnectTests`.
+  - A queue registered twice without a stop belongs to the last registration for good; the earlier one neither starts
+    again nor counts for the health check.
+  - Tests: `EndpointReconnectTests`, `EndpointRecoveryTests`.
 - **AB#11877** — Messages of one event queue run in parallel again, up to `ConcurrentMessageLimit`. Since AB#11755 each
-  queue handled one message at a time, whatever the options said. The defaults are those of MassTransit 8.5.12: prefetch
-  count `max(processor count × 2, 16)`, concurrency equal to the prefetch count. Consumers with a limit of 1 and
-  `RoutedEventConsumerOptions.LatestOnly` stay serial (`EndpointReconnectTests`, `ConsumptionLimitsTests`).
+  queue handled one message at a time, whatever the options said. The default is that of MassTransit 8.5.12:
+  `max(processor count × 2, 16)` messages at once. The broker pushes no more messages than are handled at once, so none
+  waits in a process behind a long run. Consumers with a limit of 1 and `RoutedEventConsumerOptions.LatestOnly` stay
+  serial (`EndpointReconnectTests`, `ConsumptionLimitTests`).
 
 ### Known limitations
 

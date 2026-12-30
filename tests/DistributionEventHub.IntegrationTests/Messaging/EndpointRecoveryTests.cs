@@ -573,6 +573,59 @@ public class EndpointRecoveryTests : IAsyncLifetime
         consumers.Keys.Should().Contain(q => q.Contains("::peer"), "the command queue of the peer is listed");
     }
 
+    /// <summary>
+    ///     The connection is lost while a stopped registration still works on a message: its listener does not come back
+    ///     with the connection. The broker delivers the message again, to the registration that serves the queue now.
+    /// </summary>
+    [Fact]
+    public async Task ConnectionLostDuringALongRunOfAStoppedRegistration_OnlyTheNewRegistrationConsumes()
+    {
+        _victim.GetRequiredService<WolverineMessagingHost>().EndpointStopTimeout = TimeSpan.FromSeconds(2);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await _ticks.DisposeAsync();
+            var control = _victim.GetRequiredService<IEventHubControl>();
+            var old = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, async tick =>
+            {
+                _received.Add("old", tick.Id);
+                await release.Task;
+            });
+            await old.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+            await SendTickAsync("long");
+            await TestHelpers.WaitForCondition(() => _received.Count("old", "long") == 1, Patience);
+            await old.DisposeAsync();
+            var current = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
+            {
+                _received.Add("current", tick.Id);
+                return Task.CompletedTask;
+            });
+            await current.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+
+            await _broker.CloseVictimConnectionsAsync();
+
+            await TestHelpers.WaitForCondition(() => _received.Count("current", "long") == 1, Patience);
+            // Longer than the recovery interval of the client (5 s) and a round of the supervisor.
+            await Task.Delay(TimeSpan.FromSeconds(12), TestContext.Current.CancellationToken);
+            var queues = await _broker.ListQueuesAsync();
+            EventQueueConsumers(queues).Single(q => q.Key.Contains("ticks")).Value
+                .Should().Be(1, "only the current registration consumes. Queues: {0}", queues);
+            for (var i = 0; i < 10; i++)
+            {
+                await SendTickAsync("after-" + i);
+            }
+
+            await TestHelpers.WaitForCondition(
+                () => Enumerable.Range(0, 10).All(i => _received.Count("current", "after-" + i) == 1), Patience);
+            Enumerable.Range(0, 10).Sum(i => _received.Count("old", "after-" + i)).Should().Be(0);
+            _received.Count("old", "long").Should().Be(1);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
     /// <summary>Consumers per event queue (the routed tick queue and the broadcast queues) from the broker's queue list.</summary>
     private static Dictionary<string, int> EventQueueConsumers(string queueList) => queueList
         .Split([" | ", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)

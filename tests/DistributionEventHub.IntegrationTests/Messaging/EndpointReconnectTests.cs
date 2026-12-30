@@ -297,6 +297,7 @@ public class EndpointReconnectTests(RabbitMqFixture rabbitMq)
     public async Task ReconnectsUnderLoad_EveryMessageIsHandledExactlyOnce()
     {
         const int count = 300;
+        var refusedBefore = await CountRefusedAsync();
         await using var host = await StartHostAsync();
         var received = new ConcurrentQueue<string>();
         var handle = Register(1);
@@ -329,6 +330,8 @@ public class EndpointReconnectTests(RabbitMqFixture rabbitMq)
         received.Select(r => int.Parse(r.Split(':')[1])).Should().BeEquivalentTo(Enumerable.Range(1, count));
         received.Select(r => r.Split(':')[0]).Distinct().Count().Should().BeGreaterThan(1, "several handlers took part");
         (await CountReadyAsync(host.Prefix + "-" + Queue)).Should().Be(0);
+        (await CountRefusedAsync()).Should().Be(refusedBefore,
+            "a stopped listener hands messages back without a permission the adapter user does not have");
 
         EndpointHandle Register(int number) => host.Control.RegisterRoutedEventConsumer<Ping>(Queue, async m =>
         {
@@ -408,6 +411,76 @@ public class EndpointReconnectTests(RabbitMqFixture rabbitMq)
         hung.Started.Should().Equal(1);
         await third.DisposeAsync();
         (await CountReadyAsync(host.Prefix + "-" + Queue)).Should().Be(0, "the long run was acknowledged");
+    }
+
+    /// <summary>
+    ///     A serial consumer with a backlog behind a run that outlives the stop: the waiting messages go to the new
+    ///     registration and do not stay in this process behind the old run.
+    /// </summary>
+    [Fact]
+    public async Task BacklogBehindALongRunOfASerialConsumer_GoesToTheNewHandler()
+    {
+        await using var host = await StartHostAsync();
+        host.Provider.GetRequiredService<WolverineMessagingHost>().EndpointStopTimeout = TimeSpan.FromSeconds(3);
+        var hung = new HeldRuns();
+        var received = new ConcurrentQueue<string>();
+        try
+        {
+            var first = host.Control.RegisterRoutedEventConsumer<Ping>(Queue, (m, _) => hung.HandleAsync(m),
+                new RoutedEventConsumerOptions { ConcurrentMessageLimit = 1 });
+            await first.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+            for (var i = 1; i <= 4; i++)
+            {
+                await SendAsync(host, Registration.ExplicitQueue, i);
+            }
+
+            await TestHelpers.WaitForCondition(() => hung.Running == 1, TimeSpan.FromSeconds(20));
+            await first.DisposeAsync();
+            await using var second = await RegisterAsync(host, Registration.ExplicitQueue, "second", received);
+            await WaitForCountAsync(received, 3);
+
+            received.Should().BeEquivalentTo("second:2", "second:3", "second:4");
+            hung.Started.Should().Equal([1], "the old handler takes nothing new");
+        }
+        finally
+        {
+            hung.Release();
+        }
+    }
+
+    /// <summary>
+    ///     Two registrations of one queue that start together (with the hub, as after an outage): the earlier one never
+    ///     gets a message, and only the last one counts for the health.
+    /// </summary>
+    [Fact]
+    public async Task RegisteredTwiceBeforeTheStart_OnlyTheLastHandlerReceives()
+    {
+        await using var host = await StartHostAsync();
+        var received = new ConcurrentQueue<string>();
+        await using (await RegisterAsync(host, Registration.ExplicitQueue, "before", received))
+        {
+            await SendAndWaitAsync(host, Registration.ExplicitQueue, 1, received);
+        }
+
+        for (var i = 2; i <= 6; i++)
+        {
+            await SendAsync(host, Registration.ExplicitQueue, i);
+        }
+
+        await host.Control.StopAsync(TestContext.Current.CancellationToken);
+        var first = host.Control.RegisterRoutedEventConsumer<Ping>(Queue, m => Add(received, "first", m.Sequence));
+        await using var second = host.Control.RegisterRoutedEventConsumer<Ping>(Queue,
+            m => Add(received, "second", m.Sequence));
+        await host.Control.StartAsync(TestContext.Current.CancellationToken);
+        await WaitForCountAsync(received, 6);
+        await first.WaitUntilReadyAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        received.Skip(1).Should().BeEquivalentTo("second:2", "second:3", "second:4", "second:5", "second:6");
+        var messaging = host.Provider.GetRequiredService<WolverineMessagingHost>();
+        messaging.GetEndpointStates().Where(s => s.Name.EndsWith(Queue, StringComparison.Ordinal))
+            .Should().ContainSingle().Which.Running.Should().BeTrue();
+        messaging.Problem.Should().BeNull();
     }
 
     /// <summary>A handler that never ends does not keep the hub from stopping.</summary>
@@ -538,6 +611,9 @@ public class EndpointReconnectTests(RabbitMqFixture rabbitMq)
 
     private static Task WaitForCountAsync(ConcurrentQueue<string> received, int count) =>
         TestHelpers.WaitForCondition(() => received.Count >= count, TimeSpan.FromSeconds(20));
+
+    private async Task<int> CountRefusedAsync() =>
+        (await rabbitMq.GetBrokerLogAsync()).Split("access_refused").Length - 1;
 
     private async Task<uint?> CountReadyAsync(string queue)
     {

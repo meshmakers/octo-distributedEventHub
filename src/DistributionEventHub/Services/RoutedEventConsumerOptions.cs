@@ -31,8 +31,8 @@ public sealed record RoutedEventConsumerOptions
 
     /// <summary>
     ///     Number of unacknowledged messages the broker pushes to this consumer. <c>null</c> means the default
-    ///     (processor count × 2, at least 16, as under MassTransit 8.5.12), raised to a higher
-    ///     <see cref="ConcurrentMessageLimit" />.
+    ///     (processor count × 2, at least 16, as under MassTransit 8.5.12). With a
+    ///     <see cref="ConcurrentMessageLimit" /> the smaller one of both applies to both.
     /// </summary>
     public int? PrefetchCount { get; init; }
 

@@ -143,7 +143,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     {
         lock (_lock)
         {
-            return _registrations.Where(r => !r.Disposed)
+            return _registrations.Where(r => r.IsCurrent)
                 .Select(r => (r.Spec.QueueName, r.State == ListenerState.Running)).ToList();
         }
     }
@@ -156,7 +156,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             string[] down;
             lock (_lock)
             {
-                down = _registrations.Where(r => r.State != ListenerState.Running && !r.Disposed)
+                down = _registrations.Where(r => r.State != ListenerState.Running && r.IsCurrent)
                     .Select(r => r.Spec.QueueName).Order(StringComparer.Ordinal).ToArray();
             }
 
@@ -440,6 +440,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
                 // Dynamic registrations are not restored by the next start; the callers register them again.
                 _registrations.RemoveAll(r => r.IsDynamic);
+                foreach (var registration in _registrations)
+                {
+                    registration.Superseded = false;
+                }
             }
 
             _exchangesSeen.Clear();
@@ -472,12 +476,24 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     public ListenerRegistration Register(ListenerSpec spec)
     {
         ListenerRegistration registration;
+        ListenerRegistration[] earlier;
         lock (_lock)
         {
+            earlier = _registrations.Where(r => r.Spec.QueueName == spec.QueueName).ToArray();
+            foreach (var other in earlier)
+            {
+                other.Superseded = true;
+            }
+
             // An earlier registration of the same queue may still be stopping: the new one starts after it.
-            var gate = _registrations.FirstOrDefault(r => r.Spec.QueueName == spec.QueueName)?.Gate;
-            registration = new ListenerRegistration(spec, gate) { IsDynamic = true };
+            registration = new ListenerRegistration(spec, earlier.FirstOrDefault()?.Gate) { IsDynamic = true };
             _registrations.Add(registration);
+        }
+
+        foreach (var other in earlier)
+        {
+            // It never starts any more, so nobody may wait for its start.
+            other.Ready.TrySetResult();
         }
 
         if (_running != null)
@@ -777,7 +793,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         ListenerRegistration[] pending;
         lock (_lock)
         {
-            pending = _registrations.Where(r => r.State != ListenerState.Running && !r.Disposed).ToArray();
+            pending = _registrations.Where(r => r.State != ListenerState.Running && r.IsCurrent).ToArray();
         }
 
         foreach (var registration in pending)
@@ -793,7 +809,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         try
         {
             var runtime = _runtime;
-            if (registration.Disposed || registration.State == ListenerState.Running || runtime == null)
+            if (!registration.IsCurrent || registration.State == ListenerState.Running || runtime == null)
             {
                 return;
             }
@@ -819,11 +835,16 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             endpoint.Compile(runtime);
             agent = new ListeningAgent(endpoint, (WolverineRuntime)runtime);
             await agent.StartAsync().ConfigureAwait(false);
+            var recovered = false;
             lock (_lock)
             {
                 if (ReferenceEquals(_runtime, runtime))
                 {
+                    recovered = registration.State == ListenerState.Faulted;
                     registration.Agent = agent;
+                    // Together with the agent: a stop of the host that takes the agent also resets the state.
+                    registration.State = ListenerState.Running;
+                    registration.NotConsumingRounds = 0;
                     agent = null;
                 }
             }
@@ -834,13 +855,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 return;
             }
 
-            if (registration.State == ListenerState.Faulted)
+            if (recovered)
             {
                 _logger.LogInformation("Receive endpoint recovered: {Queue}", registration.Spec.QueueName);
             }
 
-            registration.State = ListenerState.Running;
-            registration.NotConsumingRounds = 0;
             registration.Ready.TrySetResult();
         }
         catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -936,9 +955,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         // Set with every registration, so that no value of an earlier one stays. The endpoint is inline: a message is handled
         // inside the delivery of the channel, so the dispatch concurrency of the channel decides how many run at once
         // (Wolverine's MaxDegreeOfParallelism has no effect here).
-        var limits = ConsumptionLimits.For(spec.PrefetchCount, spec.ConcurrentMessageLimit, Environment.ProcessorCount);
-        queue.PreFetchCount = limits.PrefetchCount;
-        queue.ConsumerDispatchConcurrency = limits.Concurrency;
+        // The broker pushes no more messages than are handled at once: a message that waits in this process behind a long
+        // run would be out of reach of the next registration of the queue until that run ends.
+        var limit = ConsumptionLimit.For(spec.PrefetchCount, spec.ConcurrentMessageLimit, Environment.ProcessorCount);
+        queue.PreFetchCount = limit;
+        queue.ConsumerDispatchConcurrency = limit;
         queue.DrainWaitForPrefetch = true;
 
         foreach (var messageHandler in spec.AllHandlers)
@@ -1298,7 +1319,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             lock (_lock)
             {
                 agents = TakeAgents();
-                foreach (var registration in _registrations.Where(r => !r.Disposed))
+                foreach (var registration in _registrations.Where(r => r.IsCurrent))
                 {
                     if (registration.State == ListenerState.Running)
                     {
@@ -1367,7 +1388,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         lock (_lock)
         {
             volatileQueues = _registrations
-                .Where(r => r.State == ListenerState.Running && r.Agent != null && !r.Disposed &&
+                .Where(r => r.State == ListenerState.Running && r.Agent != null && r.IsCurrent &&
                             (r.Spec.Exclusive || r.Spec.AutoDelete || !r.Spec.Durable))
                 .ToArray();
         }
@@ -1573,6 +1594,11 @@ internal sealed class ListenerRegistration(ListenerSpec spec, SemaphoreSlim? gat
     public bool IsDynamic { get; init; }
 
     public bool Disposed { get; set; }
+
+    /// <summary>A later registration took the queue over: this one neither starts again nor counts for the health.</summary>
+    public bool Superseded { get; set; }
+
+    public bool IsCurrent => !Disposed && !Superseded;
 
     /// <summary>The listener of this registration while it runs; belongs to the Wolverine host that runs now.</summary>
     public ListeningAgent? Agent { get; set; }

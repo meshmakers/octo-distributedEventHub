@@ -233,17 +233,19 @@ consumer registered at runtime; every other event consumer has the defaults:
 
 | Option | Meaning | Default (`null`) |
 |---|---|---|
-| `PrefetchCount` | unacknowledged messages the broker pushes to this process | `max(processor count × 2, 16)`, at least the concurrency limit |
+| `PrefetchCount` | unacknowledged messages the broker pushes to this process | the concurrency limit |
 | `ConcurrentMessageLimit` | messages handled at once | the prefetch count |
 
-The defaults are those of MassTransit 8.5.12 (`TransportConfiguration.DefaultTransportConfiguration`), which earlier
-versions of this library ran on. They depend on the machine; set both options when a consumer needs a fixed number. An
-explicit prefetch count bounds the concurrency, because the broker pushes no more messages than that.
+With neither option the number is `max(processor count × 2, 16)`, as in MassTransit 8.5.12
+(`TransportConfiguration.DefaultTransportConfiguration`), which earlier versions of this library ran on. It depends on
+the machine; set an option when a consumer needs a fixed number. With both options the smaller one applies to both: the
+broker pushes no more messages than are handled at once. A message that waited in the process behind a long run would
+be out of reach of the next registration of the queue (below) and of other processes on it.
 
 Parallel handling keeps no order: a consumer that needs one message after the other sets `ConcurrentMessageLimit = 1`
 (`LatestOnly` does). The limit holds per registration, so several processes on one queue each have their own. Both are
 settings of the consuming channel (`ConsumerDispatchConcurrency` and QoS), no queue arguments; they need no broker
-permission and apply to an existing queue (`ConsumptionLimits`).
+permission and apply to an existing queue (`ConsumptionLimit`).
 
 #### Registering a queue again
 
@@ -257,10 +259,11 @@ the same queue in a running process, also with other options or another message 
 - A run that takes longer goes on in the background on its own channel, **beside** the new registration (also when that
   one has a limit of 1), and is logged as a warning. It blocks neither the new registration nor other queues, and its
   message is not delivered again when it ends. If its connection is lost before, the broker delivers the message again.
-- A queue that is registered again without a stop goes over to the last registration.
+- A queue that is registered again without a stop goes over to the last registration for good. The earlier one never
+  starts again, also not after an outage or when the last one is stopped, and does not count for the health check.
 
 Messages of another type that still wait in the queue are read as the type registered last; give another message type a
-queue of its own when messages may be left. Tests: `EndpointReconnectTests`, `ConsumptionLimitsTests`.
+queue of its own when messages may be left. Tests: `EndpointReconnectTests`, `ConsumptionLimitTests`.
 
 ### 3. Command Client (Request/Response)
 
@@ -1124,8 +1127,9 @@ So no handler runs into a disposed `IServiceProvider` during a graceful shutdown
 shutdown during `StopAsync`: a send after `StoppedAsync` starts the event host again for that send.
 
 The stop waits up to 30 s for the messages that are being handled. A handler that still runs then does not hold the stop
-for ever: the hub gives up on it at the latest 45 s later and logs a warning, and the broker delivers the message again
-once the connection is gone.
+for ever: the hub gives up on it 15 s later and logs a warning, and the broker delivers the message again once the
+connection is gone. The stop can take up to 30 s more when it begins while the supervisor restarts a lost queue whose
+handler hangs.
 
 **Fallback.** When the container is disposed without a host stop, a message can still reach a handler whose scope cannot be
 created. While the hub stops, a handler failure with an `ObjectDisposedException` in its exception chain (also inside an
