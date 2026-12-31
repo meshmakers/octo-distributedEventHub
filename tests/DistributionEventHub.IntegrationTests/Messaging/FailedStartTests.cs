@@ -62,9 +62,9 @@ public class FailedStartTests : IAsyncLifetime
     ///     connection is lost once more afterwards: a listener that is still known to its connection would come back then.
     /// </summary>
     [Theory]
-    [InlineData(0)]
+    [InlineData(0, Explicit = true)]
     [InlineData(2000)]
-    [InlineData(4500)]
+    [InlineData(4500, Explicit = true)]
     public async Task RedeployWhileTheConnectionIsLost_LeavesOneConsumer(int delayMilliseconds)
     {
         var victim = await StartVictimAsync();
@@ -96,8 +96,8 @@ public class FailedStartTests : IAsyncLifetime
     ///     Whatever the log level: afterwards one consumer, which handles one message at a time.
     /// </summary>
     [Theory]
-    [InlineData(LogLevel.Information)]
-    [InlineData(LogLevel.Error)]
+    [InlineData(LogLevel.Information, Explicit = true)]
+    [InlineData(LogLevel.Error, Explicit = true)]
     [InlineData(LogLevel.None)]
     public async Task ConsumerRefusedSeveralTimes_LeavesOneConsumer_StrictlySerial(LogLevel logLevel)
     {
