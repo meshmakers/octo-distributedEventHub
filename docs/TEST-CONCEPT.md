@@ -42,10 +42,10 @@ developer's local broker.
   (`AGENTS.md`, `docs/command-endpoints.md`).
 - `Messaging/QuickRedeployTests.cs` stops endpoints and hubs just when messages arrive and counts by message that each is
   handled once. It starts a broker of its own per test and reads every publish and delivery from the broker's firehose.
-- Long sweeps are marked `Explicit = true` (`QuickRedeployTests`, further points in time and log levels in
-  `FailedStartTests`, the stop of the hub on a frozen broker in `EndpointRecoveryTests`). They are listed as skipped, also
-  in the CI; one short representative of each runs always. Run them after a change of the start or stop of an endpoint
-  and on an upgrade of Wolverine or RabbitMQ.Client (about 7 minutes):
+- Long sweeps are marked `Explicit = true`: the sweep of `QuickRedeployTests` and further points in time and log levels
+  in `FailedStartTests` (one short representative of each runs always), and the stop of the hub on a frozen broker in
+  `QuickRedeployTests` (no representative). They are listed as skipped, also in the CI. Run them after a change of the
+  start or stop of an endpoint and on an upgrade of Wolverine or RabbitMQ.Client (about 7 minutes):
   `dotnet test tests/DistributionEventHub.IntegrationTests -c DebugL -- xUnit.Explicit=only`
 - `OCTO_DEH_TEST_LOG=/path/file.log` writes the timing diagnostics of `CommandSendOptionsTests` to a file.
 

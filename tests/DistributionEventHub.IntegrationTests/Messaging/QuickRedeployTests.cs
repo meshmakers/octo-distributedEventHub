@@ -306,6 +306,10 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
             (await ConsumersAsync(queue)).Should().Be(1, "only the current registration consumes");
             AssertEachHandledOnce();
             (Count(2, "old"), Count(3, "old")).Should().Be((0, 0), "the old handler starts nothing new");
+            clock.Restart();
+            await hub.Control.StopAsync(Token);
+            TestContext.Current.TestOutputHelper?.WriteLine($"hub stopped after {clock.Elapsed}");
+            clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(10), "nothing runs any more");
         }
         finally
         {
@@ -333,6 +337,7 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
         await old.WaitUntilReadyAsync(Token);
         TimeSpan stopped;
         Task ready;
+        Task sending;
         var clock = Stopwatch.StartNew();
         await _broker.PauseAsync(Token);
         try
@@ -341,6 +346,9 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
             ready = RegisterCurrentAsync(hub, queue, RoutedEventConsumerOptions.Default);
             await stop.WaitAsync(limit + TimeSpan.FromSeconds(15), Token);
             stopped = clock.Elapsed;
+            // The first message the broker pushes when it answers again: its consumer is still the old one.
+            sending = SendAsync(hub, queue, 11);
+            await Task.Delay(500, Token);
         }
         finally
         {
@@ -349,6 +357,7 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
 
         stopped.Should().BeCloseTo(limit, TimeSpan.FromSeconds(4), "the stop waited for the broker, but not longer");
         await ready.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        await sending;
         TestContext.Current.TestOutputHelper?.WriteLine($"stopped after {stopped}, registered after {clock.Elapsed}");
         for (var i = 1; i <= 10; i++)
         {
@@ -372,14 +381,82 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
         await _broker.PauseAsync(Token);
         try
         {
-            var clock = Stopwatch.StartNew();
-            await hub.Control.StopAsync(Token).WaitAsync(TimeSpan.FromSeconds(75), Token);
-            TestContext.Current.TestOutputHelper?.WriteLine($"stopped after {clock.Elapsed}");
+            await hub.Control.StopAsync(Token).WaitAsync(TimeSpan.FromSeconds(50), Token);
         }
         finally
         {
             await _broker.UnpauseAsync(CancellationToken.None);
         }
+    }
+
+    /// <summary>
+    ///     A handler that still runs when the connection is lost keeps other queues of the process from getting their consumer
+    ///     back. It fails with and without a stop of its endpoint, and did so before an endpoint could be registered again.
+    /// </summary>
+    [Theory(Skip = "Known fault: while a handler runs on the lost connection, the client does not finish the recovery of the " +
+                   "channels behind it. Remove the skip with its fix.")]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task HeldHandlerDuringALoss_TheOtherQueuesRecover(bool serial, bool stopped)
+    {
+        var options = serial ? new RoutedEventConsumerOptions { PrefetchCount = 1, ConcurrentMessageLimit = 1 } : RoutedEventConsumerOptions.Default;
+        await using var hub = await StartHubAsync();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await OtherAsync("before");
+            var held = hub.Control.RegisterRoutedEventConsumer<Ping>("held", async (m, _) =>
+            {
+                Add(m.Sequence, "held", "");
+                await release.Task;
+            }, options);
+            await held.WaitUntilReadyAsync(Token);
+            await OtherAsync("after-1");
+            await OtherAsync("after-2");
+            await SendAsync(hub, "held", 1);
+            await TestHelpers.WaitForCondition(() => Count(1, "held") == 1, TimeSpan.FromSeconds(20));
+            if (stopped)
+            {
+                _ = held.DisposeAsync().AsTask();
+                await Task.Delay(1000, Token);
+            }
+
+            (await _broker.ExecAsync(["rabbitmqctl", "close_all_connections", "connection lost test"], Token)).ExitCode.Should().Be(0);
+            var clock = Stopwatch.StartNew();
+            await Task.Delay(15000, Token);
+            await SendAsync(hub, "before", 11);
+            await SendAsync(hub, "after-1", 12);
+            await SendAsync(hub, "after-2", 13);
+            for (var i = 0; i < 250 && !new[] { 11, 12, 13 }.All(IsSettled); i++)
+            {
+                await Task.Delay(100, Token);
+            }
+
+            var beforeTheRelease = string.Join(", ", new[] { 11, 12, 13 }.Select(s => Count(s, "end")));
+            var after = clock.Elapsed;
+            release.TrySetResult();
+            for (var i = 0; i < 200 && !new[] { 11, 12, 13 }.All(IsSettled); i++)
+            {
+                await Task.Delay(100, Token);
+            }
+
+            var report = $"RESULT serial {serial}, stopped {stopped}: handled while the handler is held (before, after-1, after-2): " +
+                         $"{beforeTheRelease} at {after.TotalSeconds:F0} s; 20 s after its end: {string.Join(", ", new[] { 11, 12, 13 }.Select(s => Count(s, "end")))}";
+            TestContext.Current.TestOutputHelper?.WriteLine(report);
+            beforeTheRelease.Should().Be("1, 1, 1", report);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        Task OtherAsync(string queue) => hub.Control.RegisterRoutedEventConsumer<Ping>(queue, (m, _) =>
+        {
+            Add(m.Sequence, "end", queue);
+            return Task.CompletedTask;
+        }, options).WaitUntilReadyAsync(Token);
     }
 
     private Task RegisterCurrentAsync(Hub hub, string queue, RoutedEventConsumerOptions options) => hub.Control

@@ -271,10 +271,11 @@ stops). A stopped Wolverine listener does not run a message that still arrives: 
 acknowledges the original afterwards. When its channel closes in between, the broker delivers the original again, and the
 message runs twice. The confirmation of the broker (cancel-ok) alone is not enough, because with parallel dispatch it can
 overtake a delivery. The 50 ms are a reserve, not a proof: no public API of Wolverine 7.4.2 or RabbitMQ.Client 7.2 tells
-whether a delivery is still between dispatcher and handler. The wait ends early when the channel is lost, and the client
+whether a delivery is still between dispatcher and handler. The wait ends when the channel is lost, and the client
 gives up on a broker that does not answer after 20 s; the 30 s above hold for all of it together. When the connection is
 lost or the broker does not answer in that moment, a message can still be delivered twice, as with every lost connection.
-On an upgrade of Wolverine check `InlineReceiver` and `RabbitMqListener.StopAsync` again. Tests: `QuickRedeployTests`; its
+On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync` and the value `ListeningConnectionAlive` of
+its RabbitMQ health check (it tells that a stopped listener lost its connection) again. Tests: `QuickRedeployTests`; its
 sweep over all kinds of endpoints runs only on purpose (`docs/TEST-CONCEPT.md`).
 
 ### 3. Command Client (Request/Response)

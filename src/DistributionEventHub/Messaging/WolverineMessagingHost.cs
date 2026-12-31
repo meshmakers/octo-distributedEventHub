@@ -124,9 +124,6 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// </summary>
     internal static readonly TimeSpan LastDeliveriesPause = TimeSpan.FromMilliseconds(50);
 
-    /// <summary>How often a stop that waits for the cancel-ok looks whether the channel it would arrive on is lost.</summary>
-    private static readonly TimeSpan LostChannelCheckPause = TimeSpan.FromMilliseconds(250);
-
     private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
@@ -1229,6 +1226,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
         catch (TimeoutException)
         {
+            // A broker that did not answer may still push a message when it wakes up: it is handed back, not handled.
+            agent.LatchReceiver();
             _logger.LogWarning(
                 "The stopped receive endpoint {Queue} is still handling messages after {Timeout}; they are finished in the " +
                 "background, beside the next registration of the queue", queueName, EndpointStopTimeout);
@@ -1265,9 +1264,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///         <see cref="IListener.StopAsync" /> waits for the cancel-ok, because the queue has
     ///         <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> (<see cref="BuildEndpoint" />). No message waits in this
     ///         process behind a running one (<see cref="ConsumptionLimit" />), so the old handler starts nothing more than
-    ///         what was on its way. The wait ends early when the channel is lost, and the client gives up on a
-    ///         broker that does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as long as
-    ///         that handler, like the stop that follows; the callers limit both together.
+    ///         what was on its way. The wait ends when the channel is lost, and the client gives up on a broker that
+    ///         does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as long as that handler,
+    ///         like the stop that follows. The callers limit both together. Never end it by a look at the connection state of
+    ///         the listener, which can be wrong (<see cref="AbandonLostChannelAsync" />): the stop that follows would send a
+    ///         second cancel, and only one of the two gets its answer.
     ///     </para>
     /// </summary>
     private async Task EndConsumerAsync(IListener? listener, Uri queue)
@@ -1279,22 +1280,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
         try
         {
-            var cancelled = listener.StopAsync().AsTask();
-            while (!cancelled.IsCompleted && !IsLost(listener))
-            {
-                await Task.WhenAny(cancelled, Task.Delay(LostChannelCheckPause)).ConfigureAwait(false);
-            }
-
-            if (!cancelled.IsCompleted)
-            {
-                // No cancel-ok arrives any more; the broker delivers again what is not acknowledged.
-                _ = cancelled.ContinueWith(
-                    t => _logger.LogDebug(t.Exception, "Cancelling the consumer of the lost listener of {Queue} failed", queue),
-                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-                return;
-            }
-
-            await cancelled.ConfigureAwait(false);
+            await listener.StopAsync().ConfigureAwait(false);
             await Task.Delay(LastDeliveriesPause).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -1303,21 +1289,31 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
     }
 
-    private static bool IsLost(IListener listener) =>
-        listener is IReportConnectionState { ConnectionState: not TransportConnectionState.Connected };
-
     /// <summary>
     ///     A stopped listener that still waits for a handler must not come back: when its connection recovers, Wolverine
     ///     rebuilds every listener that is not disposed, and this one would consume beside the current one and hand
-    ///     every message back. When its channel is lost there is nothing left to acknowledge on it, so it is disposed before
-    ///     the client recovers the connection (5 s after the loss).
+    ///     every message back. When the connection is lost there is nothing left to acknowledge on it, so it is disposed
+    ///     before the client recovers the connection (5 s after the loss).
+    ///     <para>
+    ///         The state of the connection decides, not that of the listener. The client reports the loss to the channels of a
+    ///         connection one after the other, and a handler that still runs on one of them holds up the others. When it
+    ///         ends, they are told about a loss they recovered from long ago, and Wolverine 7.4.2 reports them as not
+    ///         connected from then on. Disposing such a listener would close the channel under its handler, and the broker
+    ///         would deliver the message again.
+    ///     </para>
     /// </summary>
     private async Task AbandonLostChannelAsync(IListener? listener, Task stop, string queueName)
     {
+        if (listener == null || _runtime is not { } runtime || _transport is not { } transport)
+        {
+            return;
+        }
+
+        var health = transport.BuildHealthCheck(runtime);
         while (!stop.IsCompleted)
         {
             await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
-            if (!stop.IsCompleted && listener != null && IsLost(listener))
+            if (!stop.IsCompleted && await IsListeningConnectionLostAsync(health).ConfigureAwait(false))
             {
                 try
                 {
@@ -1332,6 +1328,18 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 return;
             }
         }
+    }
+
+    /// <summary>
+    ///     Wolverine's public health check of the transport names the state of the listening connection under this key. Check it on
+    ///     an upgrade: without it a stopped listener comes back after a lost connection (<c>EndpointRecoveryTests</c> fails).
+    /// </summary>
+    private const string ListeningConnectionAlive = "ListeningConnectionAlive";
+
+    private static async Task<bool> IsListeningConnectionLostAsync(WolverineTransportHealthCheck health)
+    {
+        var result = await health.CheckHealthAsync().ConfigureAwait(false);
+        return result.Data is { } data && data.TryGetValue(ListeningConnectionAlive, out var alive) && alive is false;
     }
 
     /// <summary>Declares the queue, its exchanges and bindings (an exclusive queue on the connection Wolverine consumes on).</summary>
