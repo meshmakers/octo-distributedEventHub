@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 using FluentAssertions;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration;
@@ -571,6 +572,83 @@ public class EndpointRecoveryTests : IAsyncLifetime
         consumers.Should().NotBeEmpty(because).And.OnlyContain(q => q.Value == 1, because);
         consumers.Keys.Should().Contain(q => q.Contains("::victim"), "the command queue of the victim is listed");
         consumers.Keys.Should().Contain(q => q.Contains("::peer"), "the command queue of the peer is listed");
+    }
+
+    /// <summary>
+    ///     The connection is lost while a stopped registration still works on a message: its listener does not come back
+    ///     with the connection. The broker delivers the message again, to the registration that serves the queue now.
+    ///     When the held run ends, the client tells the other listeners about that loss, long after they recovered, and
+    ///     Wolverine reports them as not connected from then on, although they consume: neither may a stopped listener be
+    ///     taken for lost (the message it is handling would be delivered again) nor the stop of the hub wait in vain.
+    /// </summary>
+    [Fact]
+    public async Task ConnectionLostDuringALongRunOfAStoppedRegistration_OnlyTheNewRegistrationConsumes()
+    {
+        _victim.GetRequiredService<WolverineMessagingHost>().EndpointStopTimeout = TimeSpan.FromSeconds(2);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await _ticks.DisposeAsync();
+            var control = _victim.GetRequiredService<IEventHubControl>();
+            var old = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, async tick =>
+            {
+                _received.Add("old", tick.Id);
+                await release.Task;
+            });
+            await old.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+            await SendTickAsync("long");
+            await TestHelpers.WaitForCondition(() => _received.Count("old", "long") == 1, Patience);
+            await old.DisposeAsync();
+            var current = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, async tick =>
+            {
+                _received.Add("current", tick.Id);
+                await Task.Delay(tick.Id == "slow" ? 6000 : 0);
+            });
+            await current.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+            // Registered until the hub stops.
+            await control.RegisterRoutedEventConsumer<RecoveryTick>("recovery::other", _ => Task.CompletedTask)
+                .WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+
+            await _broker.CloseVictimConnectionsAsync();
+
+            await TestHelpers.WaitForCondition(() => _received.Count("current", "long") == 1, Patience);
+            // Longer than the recovery interval of the client (5 s) and a round of the supervisor.
+            await Task.Delay(TimeSpan.FromSeconds(12), TestContext.Current.CancellationToken);
+            var queues = await _broker.ListQueuesAsync();
+            EventQueueConsumers(queues).Single(q => q.Key.Contains("ticks")).Value
+                .Should().Be(1, "only the current registration consumes. Queues: {0}", queues);
+            for (var i = 0; i < 10; i++)
+            {
+                await SendTickAsync("after-" + i);
+            }
+
+            await TestHelpers.WaitForCondition(
+                () => Enumerable.Range(0, 10).All(i => _received.Count("current", "after-" + i) == 1), Patience);
+            Enumerable.Range(0, 10).Sum(i => _received.Count("old", "after-" + i)).Should().Be(0);
+            _received.Count("old", "long").Should().Be(1);
+
+            await SendTickAsync("slow");
+            await TestHelpers.WaitForCondition(() => _received.Count("current", "slow") == 1, Patience);
+            await current.DisposeAsync();
+            release.TrySetResult();
+            var last = control.RegisterRoutedEventConsumer<RecoveryTick>(TickQueue, tick =>
+            {
+                _received.Add("last", tick.Id);
+                return Task.CompletedTask;
+            });
+            await last.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(6), TestContext.Current.CancellationToken);
+            var clock = Stopwatch.StartNew();
+            await control.StopAsync(TestContext.Current.CancellationToken);
+            TestContext.Current.TestOutputHelper?.WriteLine($"RESULT stopped after {clock.Elapsed}");
+            (_received.Count("current", "slow"), _received.Count("last", "slow"), clock.Elapsed < TimeSpan.FromSeconds(10))
+                .Should().Be((1, 0, true), "a run that outlives the stop is acknowledged on its own channel, and the stop of " +
+                    "the hub waits for nothing. It took {0}", clock.Elapsed);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
     }
 
     /// <summary>Consumers per event queue (the routed tick queue and the broadcast queues) from the broker's queue list.</summary>

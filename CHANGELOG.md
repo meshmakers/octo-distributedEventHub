@@ -103,6 +103,32 @@ until a release assigns the version.
   - Tests: `ShutdownTests` (host stop with broadcasts arriving, container disposed without a stop, shared queue keeps the
     message, per-instance error queue topology), `ShutdownAndErrorQueueTests`.
 
+- **AB#11876** — An event queue that is stopped and registered again in a running process is served by its new handler and
+  options. Since AB#11755 the handler of the first registration kept getting every message until the hub stopped, because
+  Wolverine keeps one listening agent per queue and that agent caches its handler. Every registration now has an agent of
+  its own.
+  - Messages of another type than the queue had first were acknowledged without being handled, that is, lost: Wolverine
+    learned the message types of a queue only once. The hub now makes the type of every registration known.
+  - A run longer than 30 s at the stop of its endpoint keeps its channel until it ends and is acknowledged once, beside
+    the next registration of the queue. Before, the stop closed the channel under it, so the broker delivered the message
+    again.
+  - A message that arrives while an endpoint or the whole hub stops is handled once. The stop waits for the broker's
+    confirmation that the consumer ended, and 50 ms for deliveries that are already on their way, before it closes the
+    listener (`QuickRedeployTests`). A stop therefore takes at least 50 ms.
+  - A listener that Wolverine reports as not connected although it consumes (after a connection loss during a long run of a
+    stopped endpoint) is no longer closed under its running handler (`EndpointRecoveryTests`).
+  - A queue registered twice without a stop belongs to the last registration for good; the earlier one neither starts
+    again nor counts for the health check.
+  - Tests: `EndpointReconnectTests`, `EndpointRecoveryTests`.
+  - An endpoint whose start failed (connection just lost, consumer refused) left its listener registered with the
+    connection, and every such listener consumed again after the recovery, with the old handler. The listeners of failed
+    starts are disposed now (`WolverineListenerTracker`, `FailedStartTests`).
+- **AB#11877** — Messages of one event queue run in parallel again, up to `ConcurrentMessageLimit`. Since AB#11755 each
+  queue handled one message at a time, whatever the options said. The default is that of MassTransit 8.5.12:
+  `max(processor count × 2, 16)` messages at once. The broker pushes no more messages than are handled at once, so none
+  waits in a process behind a long run. Consumers with a limit of 1 and `RoutedEventConsumerOptions.LatestOnly` stay
+  serial (`EndpointReconnectTests`, `ConsumptionLimitTests`).
+
 ### Known limitations
 
 - Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.

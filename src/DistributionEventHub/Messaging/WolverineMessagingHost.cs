@@ -44,8 +44,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     /// <summary>
     ///     In how many rounds in a row the listener of an exclusive queue must report its channel as not consuming
-    ///     (<see cref="TransportConnectionState" /> other than Connected, read from Wolverine's public
-    ///     <see cref="IEndpointCollection.CollectEndpointHealth" />) before the supervisor declares its queue again and
+    ///     (<see cref="TransportConnectionState" /> other than Connected, read from the listener's public
+    ///     <see cref="IReportConnectionState" />) before the supervisor declares its queue again and
     ///     restarts it. An exclusive queue belongs to Wolverine's listening connection, so the supervisor never looks for it
     ///     with a passive declare from its probe connection: the broker answers that with RESOURCE_LOCKED and logs a
     ///     channel error (AB#11783, AB#11853). A lost exclusive queue (its connection was lost, or it was deleted at the
@@ -80,6 +80,50 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// </summary>
     internal static readonly TimeSpan ShutdownRequeuePause = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    ///     How long the stop of the whole Wolverine host waits for messages that are being handled (Wolverine's default).
+    ///     While the host runs there is no limit (see <see cref="StopAgentAsync" />).
+    /// </summary>
+    internal static readonly TimeSpan HostDrainTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    ///     How long the stop of a Wolverine host may take after its endpoints were drained. The RabbitMQ client closes a
+    ///     connection only when no handler of it runs any more, without a limit of its own.
+    /// </summary>
+    internal static readonly TimeSpan HostStopTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    ///     The pause after the first replacement of the Wolverine host because of a failed start whose listener was not
+    ///     found (<see cref="ReplaceHostWithLostListenersAsync" />). It doubles with every further one, up to
+    ///     <see cref="MaximumHostReplacementPause" />: a queue that fails for good must not disturb the others in every round.
+    /// </summary>
+    internal static readonly TimeSpan InitialHostReplacementPause = TimeSpan.FromMinutes(1);
+
+    internal static readonly TimeSpan MaximumHostReplacementPause = TimeSpan.FromMinutes(30);
+
+    /// <summary>
+    ///     How long the next registration of a queue waits for the messages the stopped endpoint is still handling.
+    ///     After that it starts beside them, as under MassTransit. Tests shorten it.
+    /// </summary>
+    internal TimeSpan EndpointStopTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    ///     How long a stopping listener stays open after the broker confirmed the end of its consumer (cancel-ok).
+    ///     <para>
+    ///         Why: messages of a queue are dispatched in parallel, so the cancel-ok can overtake a delivery that a dispatcher
+    ///         took just before and that has not reached the receiver yet. When the listener closes in that moment, Wolverine
+    ///         publishes a copy of the message and cannot acknowledge the original any more: the broker delivers both.
+    ///     </para>
+    ///     <para>
+    ///         This is a reserve, not a proof. The way from the dispatcher to the receiver is a few synchronous calls
+    ///         (microseconds; a pause of the whole process stops this wait as well), and neither Wolverine 7.4.2 nor
+    ///         RabbitMQ.Client 7.2 tells through its public API whether a delivery is on it. Measured with stops aimed at
+    ///         arriving messages: without this pause 14 of 500 messages of parallel endpoints ran twice, with it 0 of 6600 on
+    ///         all kinds of endpoints (<c>QuickRedeployTests</c>).
+    ///     </para>
+    /// </summary>
+    internal static readonly TimeSpan LastDeliveriesPause = TimeSpan.FromMilliseconds(50);
+
     private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
@@ -93,7 +137,17 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private IHost? _host;
     private IWolverineRuntime? _runtime;
     private RabbitMqTransport? _transport;
+    private WolverineListenerTracker? _listeners;
     private CancellationTokenSource? _running;
+
+    /// <summary>
+    ///     Queues with a failed start on the current host whose listener was not found: it may consume again with the next
+    ///     recovery of the connection. They are not started again on this host. Guarded by <see cref="_lock" />.
+    /// </summary>
+    private readonly HashSet<string> _lostListeners = [];
+    private TimeSpan _hostReplacementPause = InitialHostReplacementPause;
+    private long _nextHostReplacement;
+    private int _hostReplacements;
 
     /// <summary>
     ///     Cancelled by <see cref="StopAsync" /> before it waits for the gate: ends a start of the Wolverine host that is
@@ -125,7 +179,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     {
         lock (_lock)
         {
-            return _registrations.Where(r => !r.Disposed)
+            return _registrations.Where(r => r.IsCurrent)
                 .Select(r => (r.Spec.QueueName, r.State == ListenerState.Running)).ToList();
         }
     }
@@ -138,7 +192,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             string[] down;
             lock (_lock)
             {
-                down = _registrations.Where(r => r.State != ListenerState.Running && !r.Disposed)
+                down = _registrations.Where(r => r.State != ListenerState.Running && r.IsCurrent)
                     .Select(r => r.Spec.QueueName).Order(StringComparer.Ordinal).ToArray();
             }
 
@@ -169,10 +223,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             }
 
             var factory = BrokerConnectionFactory.Create(_transportOptions.Value, "octo-eventhub-events");
+            var listeners = new WolverineListenerTracker(_loggerFactory) { Enabled = TrackListeners };
             var host = new HostBuilder()
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(_loggerFactory);
+                    services.AddSingleton<ILoggerFactory>(listeners);
                     services.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
                 })
                 .UseWolverine(opts =>
@@ -182,6 +237,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     // The default retry of a send is asynchronous and ends in "Discarding message": the caller would never
                     // hear that the message was lost. The synchronous one throws, and SendToExchangeAsync retries it.
                     opts.Durability.UseSyncRetryBlock = true;
+                    // While the host runs, the channel of a stopped endpoint stays open until its handlers are done
+                    // (StopAgentAsync). UseHostDrainTimeout sets the limit for the stop of the host.
+                    opts.Durability.DrainTimeout = Timeout.InfiniteTimeSpan;
                     // Every handler is a pre-built MessageHandler: there is no code to generate, so Roslyn is not needed.
                     opts.CodeGeneration.TypeLoadMode = JasperFx.CodeGeneration.TypeLoadMode.Static;
                     // A message that could not run because the service is shutting down goes back to the broker,
@@ -231,6 +289,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 throw;
             }
 
+            // Before the runtime: a start that sees the runtime also needs the tracker of its listeners.
+            _listeners = listeners;
             _runtime = host.Services.GetRequiredService<IWolverineRuntime>();
             _transport = _runtime.Options.Transports.GetOrCreate<RabbitMqTransport>();
             _host = host;
@@ -241,12 +301,94 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
     }
 
+    /// <summary>From now on a stop waits for running handlers only for <see cref="HostDrainTimeout" />.</summary>
+    private static void UseHostDrainTimeout(IHost host) =>
+        host.Services.GetRequiredService<IWolverineRuntime>().DurabilitySettings.DrainTimeout = HostDrainTimeout;
+
+    /// <summary>
+    ///     Stops and disposes a host. It returns after <see cref="HostStopTimeout" /> at the latest: a handler that does
+    ///     not end must block neither the shutdown of the service nor the supervisor, which starts the next host.
+    /// </summary>
+    private async Task EndHostAsync(IHost host, CancellationToken cancellationToken)
+    {
+        var end = Task.Run(async () =>
+        {
+            try
+            {
+                await host.StopAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                host.Dispose();
+            }
+        }, CancellationToken.None);
+        try
+        {
+            await end.WaitAsync(HostStopTimeout, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!end.IsCompleted)
+        {
+            _logger.LogWarning(
+                "A handler still runs after the event host was stopped; the connections of the host close when it ends");
+            _ = end.ContinueWith(t => _logger.LogDebug(t.Exception, "The abandoned stop of the event host failed"),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
+    }
+
+    /// <summary>
+    ///     Takes the listeners from the registrations, to be stopped with the host they belong to. Call it with
+    ///     <see cref="_lock" /> held.
+    /// </summary>
+    private List<ListeningAgent> TakeAgents()
+    {
+        List<ListeningAgent> agents = [];
+        foreach (var registration in _registrations)
+        {
+            if (registration.Agent is { } agent)
+            {
+                agents.Add(agent);
+                registration.Agent = null;
+            }
+        }
+
+        return agents;
+    }
+
+    /// <summary>Stops the listeners and waits for their handlers, at most for <paramref name="limit" />.</summary>
+    private async Task DrainAgentsAsync(IEnumerable<ListeningAgent> agents, TimeSpan limit)
+    {
+        try
+        {
+            await DrainAgentsAsync(agents).WaitAsync(limit).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("Handlers still run {Limit} after their receive endpoints were stopped; not waiting any longer",
+                limit);
+        }
+    }
+
+    private Task DrainAgentsAsync(IEnumerable<ListeningAgent> agents) =>
+        Task.WhenAll(agents.Select(async agent =>
+        {
+            try
+            {
+                await EndConsumerAsync(agent.Listener, agent.Uri).ConfigureAwait(false);
+                await agent.StopAndDrainAsync().ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                _logger.LogDebug(e, "Stopping the receive endpoint {Queue} with the event host failed", agent.Uri);
+            }
+        }));
+
     /// <summary>Ends a host whose start was abandoned: it is stopped, then disposed, without anyone waiting for it.</summary>
     private async Task AbandonStartAsync(IHost host, Task start)
     {
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            UseHostDrainTimeout(host);
             await host.StopAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -296,7 +438,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             {
                 foreach (var spec in _registry.Specs.Where(s => _registrations.All(r => r.Spec != s)))
                 {
-                    _registrations.Add(new ListenerRegistration(spec));
+                    // One gate per queue: two starts of one queue never run at the same time.
+                    var gate = _registrations.FirstOrDefault(r => r.Spec.QueueName == spec.QueueName)?.Gate;
+                    _registrations.Add(new ListenerRegistration(spec, gate));
                 }
             }
 
@@ -315,6 +459,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         IHost? host;
+        List<ListeningAgent> agents;
         _stopping = true;
         // A start that waits for an unreachable broker holds the gate: it ends first (see _stopSignal).
         await Interlocked.Exchange(ref _stopSignal, new CancellationTokenSource()).CancelAsync().ConfigureAwait(false);
@@ -343,6 +488,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             _transport = null;
             lock (_lock)
             {
+                agents = TakeAgents();
+                _lostListeners.Clear();
                 foreach (var registration in _registrations.Where(r => !r.Disposed))
                 {
                     registration.State = ListenerState.Pending;
@@ -350,6 +497,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
                 // Dynamic registrations are not restored by the next start; the callers register them again.
                 _registrations.RemoveAll(r => r.IsDynamic);
+                foreach (var registration in _registrations)
+                {
+                    registration.Superseded = false;
+                }
             }
 
             _exchangesSeen.Clear();
@@ -360,14 +511,12 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             _gate.Release();
         }
 
-        try
-        {
-            await host.StopAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            host.Dispose();
-        }
+        UseHostDrainTimeout(host);
+        // The messages that are being handled are finished and acknowledged before the connections close. As in
+        // Wolverine's own stop the drain timeout limits this wait, not the token.
+        await DrainAgentsAsync(agents, HostDrainTimeout).ConfigureAwait(false);
+        await EndHostAsync(host, cancellationToken.IsCancellationRequested ? CancellationToken.None : cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -383,10 +532,25 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// <summary>Adds a receive endpoint at runtime. It starts at once when the host runs, else with the host.</summary>
     public ListenerRegistration Register(ListenerSpec spec)
     {
-        var registration = new ListenerRegistration(spec) { IsDynamic = true };
+        ListenerRegistration registration;
+        ListenerRegistration[] earlier;
         lock (_lock)
         {
+            earlier = _registrations.Where(r => r.Spec.QueueName == spec.QueueName).ToArray();
+            foreach (var other in earlier)
+            {
+                other.Superseded = true;
+            }
+
+            // An earlier registration of the same queue may still be stopping: the new one starts after it.
+            registration = new ListenerRegistration(spec, earlier.FirstOrDefault()?.Gate) { IsDynamic = true };
             _registrations.Add(registration);
+        }
+
+        foreach (var other in earlier)
+        {
+            // It never starts any more, so nobody may wait for its start.
+            other.Ready.TrySetResult();
         }
 
         if (_running != null)
@@ -397,22 +561,34 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         return registration;
     }
 
-    public async Task RemoveAsync(ListenerRegistration registration, CancellationToken cancellationToken)
+    /// <summary>
+    ///     Removes a receive endpoint: it takes no new message; the messages that are being handled are finished and
+    ///     acknowledged. The token ends the wait of the caller, not the removal.
+    /// </summary>
+    public Task RemoveAsync(ListenerRegistration registration, CancellationToken cancellationToken)
     {
         registration.Disposed = true;
-        lock (_lock)
-        {
-            _registrations.Remove(registration);
-        }
+        return RemoveCoreAsync(registration).WaitAsync(cancellationToken);
+    }
 
+    private async Task RemoveCoreAsync(ListenerRegistration registration)
+    {
         try
         {
-            await StopListenerAsync(registration, cancellationToken).ConfigureAwait(false);
+            await StopListenerAsync(registration).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
             // The broker may be away; the registration is gone and is not started again.
             _logger.LogDebug(e, "Stopping the receive endpoint {Queue} failed", registration.Spec.QueueName);
+        }
+        finally
+        {
+            // Only now: a registration of the same queue made meanwhile found the gate through this one.
+            lock (_lock)
+            {
+                _registrations.Remove(registration);
+            }
         }
     }
 
@@ -514,6 +690,15 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     /// <summary>How many receive endpoints the supervisor restarted because their listener stopped consuming (for the tests).</summary>
     internal int LostListenerRestarts => Volatile.Read(ref _lostListenerRestarts);
+
+    /// <summary>How often the Wolverine host was replaced because the listener of a failed start was not found (for the tests).</summary>
+    internal int HostReplacements => Volatile.Read(ref _hostReplacements);
+
+    /// <summary>
+    ///     A test sets it to false before the start: the listener of a failed start is then not found, as after an upgrade of
+    ///     Wolverine that logs differently (<see cref="WolverineListenerTracker" />).
+    /// </summary>
+    internal bool TrackListeners { get; set; } = true;
 
     /// <summary>Runs inside every read of the endpoint health; a test sets it to throw to force the fallback probe.</summary>
     internal Action? BeforeEndpointHealthRead { get; set; }
@@ -674,7 +859,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         ListenerRegistration[] pending;
         lock (_lock)
         {
-            pending = _registrations.Where(r => r.State != ListenerState.Running && !r.Disposed).ToArray();
+            pending = _registrations.Where(r => r.State != ListenerState.Running && r.IsCurrent).ToArray();
         }
 
         foreach (var registration in pending)
@@ -686,14 +871,35 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private async Task TryStartAsync(ListenerRegistration registration, CancellationToken cancellationToken)
     {
         await registration.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        ListeningAgent? agent = null;
+        IWolverineRuntime? runtime = null;
+        // The listener of this start may exist and nobody holds it (see WolverineListenerTracker).
+        var listenerLeft = false;
         try
         {
-            if (registration.Disposed || registration.State == ListenerState.Running || _runtime == null)
+            runtime = _runtime;
+            if (!registration.IsCurrent || registration.State == ListenerState.Running || runtime == null)
             {
                 return;
             }
 
+            lock (_lock)
+            {
+                if (_lostListeners.Contains(registration.Spec.QueueName))
+                {
+                    // Every further start on this host could leave one more consumer: it waits for the next host.
+                    registration.State = ListenerState.Faulted;
+                    return;
+                }
+            }
+
             await DeclareTopologyAsync(registration.Spec, cancellationToken).ConfigureAwait(false);
+            // Registered again without a stop: the last registration takes the queue over.
+            foreach (var other in TakeAgentsOfTheSameQueue(registration))
+            {
+                await StopAgentAsync(other, registration.Spec.QueueName).ConfigureAwait(false);
+            }
+
             var endpoint = BuildEndpoint(registration);
             if (registration.Spec.Exclusive)
             {
@@ -702,15 +908,46 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 await endpoint.SetupAsync(_loggerFactory.CreateLogger<WolverineMessagingHost>()).ConfigureAwait(false);
             }
 
-            await _runtime.Endpoints.StartListenerAsync(endpoint, cancellationToken).ConfigureAwait(false);
-            registration.Endpoint = endpoint;
-            if (registration.State == ListenerState.Faulted)
+            // Every registration gets a listening agent of its own. Wolverine's endpoint collection keeps one agent per
+            // queue and starts it again, and that agent calls the handler it cached with the first message, whatever is
+            // registered later. An agent of its own also starts while the one before still finishes a message.
+            endpoint.Compile(runtime);
+            // Before the listener exists: this opens a channel, and its failure leaves nothing behind.
+            await endpoint.InitializeAsync(_loggerFactory.CreateLogger<WolverineMessagingHost>()).ConfigureAwait(false);
+            agent = new ListeningAgent(endpoint, (WolverineRuntime)runtime);
+            listenerLeft = true;
+            await agent.StartAsync().ConfigureAwait(false);
+            listenerLeft = agent.Listener == null;
+            if (agent.Listener is { } listener)
+            {
+                _listeners?.Accept(listener);
+            }
+
+            var recovered = false;
+            lock (_lock)
+            {
+                if (ReferenceEquals(_runtime, runtime))
+                {
+                    recovered = registration.State == ListenerState.Faulted;
+                    registration.Agent = agent;
+                    // Together with the agent: a stop of the host that takes the agent also resets the state.
+                    registration.State = ListenerState.Running;
+                    registration.NotConsumingRounds = 0;
+                    agent = null;
+                }
+            }
+
+            if (agent != null)
+            {
+                // The host was stopped meanwhile; the registration starts with the next one.
+                return;
+            }
+
+            if (recovered)
             {
                 _logger.LogInformation("Receive endpoint recovered: {Queue}", registration.Spec.QueueName);
             }
 
-            registration.State = ListenerState.Running;
-            registration.NotConsumingRounds = 0;
             registration.Ready.TrySetResult();
         }
         catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -724,8 +961,79 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
         finally
         {
+            if (agent != null)
+            {
+                await DisposeAgentAsync(agent, registration.Spec.QueueName).ConfigureAwait(false);
+            }
+
+            if (listenerLeft && agent != null)
+            {
+                await DisposeLeftoverListenersAsync(agent.Uri, registration.Spec.QueueName, runtime).ConfigureAwait(false);
+            }
+
             registration.Gate.Release();
         }
+    }
+
+    /// <summary>
+    ///     Disposes the listener a failed start left behind: with the next recovery of the connection it would consume
+    ///     beside the next one, with the handler of this registration. When it is not found, the queue is not started again
+    ///     on this host, and the supervisor replaces the host. Call it with the gate of the queue held.
+    /// </summary>
+    private async Task DisposeLeftoverListenersAsync(Uri uri, string queueName, IWolverineRuntime? runtime)
+    {
+        var tracker = _listeners;
+        var leftovers = tracker?.TakeLeftovers(uri) ?? [];
+        foreach (var listener in leftovers)
+        {
+            try
+            {
+                // Disposing takes it from the monitor of the connection first; closing its channel can wait for a handler.
+                await listener.DisposeAsync().AsTask().WaitAsync(EndpointStopTimeout).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                _logger.LogDebug(e, "Disposing the listener of the failed start of {Queue} failed", queueName);
+            }
+            finally
+            {
+                tracker!.Ended(listener);
+            }
+        }
+
+        if (leftovers.Count > 0)
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            // A host that ended meanwhile took its listeners with it.
+            if (!ReferenceEquals(_runtime, runtime) || !_lostListeners.Add(queueName))
+            {
+                return;
+            }
+        }
+
+        _logger.LogWarning(
+            "The listener of the failed start of {Queue} was not found and may consume again; the queue starts again with the " +
+            "next event host. Check WolverineListenerTracker against the version of Wolverine", queueName);
+    }
+
+    private List<ListeningAgent> TakeAgentsOfTheSameQueue(ListenerRegistration registration)
+    {
+        List<ListeningAgent> agents = [];
+        lock (_lock)
+        {
+            foreach (var other in _registrations.Where(r =>
+                         r != registration && r.Agent != null && r.Spec.QueueName == registration.Spec.QueueName))
+            {
+                agents.Add(other.Agent!);
+                other.Agent = null;
+            }
+        }
+
+        return agents;
     }
 
     private RabbitMqQueue BuildEndpoint(ListenerRegistration registration)
@@ -782,15 +1090,16 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             queue.EnvelopeMapper = mapper;
         }
 
-        if (spec.PrefetchCount is { } prefetch)
-        {
-            queue.PreFetchCount = (ushort)prefetch;
-        }
-
-        if (spec.ConcurrentMessageLimit is { } limit)
-        {
-            queue.MaxDegreeOfParallelism = limit;
-        }
+        // Set with every registration, so that no value of an earlier one stays. The endpoint is inline: a message is handled
+        // inside the delivery of the channel, so the dispatch concurrency of the channel decides how many run at once
+        // (Wolverine's MaxDegreeOfParallelism has no effect here).
+        // The broker pushes no more messages than are handled at once: a message that waits in this process behind a long
+        // run would be out of reach of the next registration of the queue until that run ends.
+        var limit = ConsumptionLimit.For(spec.PrefetchCount, spec.ConcurrentMessageLimit, Environment.ProcessorCount);
+        queue.PreFetchCount = limit;
+        queue.ConsumerDispatchConcurrency = limit;
+        // The stop of the listener waits for the cancel-ok of the broker (EndConsumerAsync).
+        queue.DrainWaitForPrefetch = true;
 
         foreach (var messageHandler in spec.AllHandlers)
         {
@@ -801,12 +1110,14 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 _loggerFactory.CreateLogger(typeof(EventListenerHandler<>).Name), null,
                 (Func<bool>)(() => _stopping), ShutdownRequeuePause)!;
             queue.RegisterStickyMessageHandler(messageHandler.MessageType, handler);
+            // Wolverine learns the message types of a queue only when the queue is compiled, once per host. A message of a
+            // type it does not know is acknowledged without being handled.
+            runtime.RegisterMessageType(messageHandler.MessageType);
         }
 
         // Wolverine gives every message of a queue with a message type that type (an envelope rule); a queue with several
         // message types names each from its envelope instead (see the mapper above).
         queue.MessageType = spec.AdditionalHandlers.Count == 0 ? spec.MessageType : null;
-        _ = runtime;
         return queue;
     }
 
@@ -872,15 +1183,21 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task StopListenerAsync(ListenerRegistration registration, CancellationToken cancellationToken)
+    private async Task StopListenerAsync(ListenerRegistration registration)
     {
-        await registration.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await registration.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var runtime = _runtime;
-            if (runtime != null && registration.Endpoint is { } endpoint && registration.State != ListenerState.Pending)
+            ListeningAgent? agent;
+            lock (_lock)
             {
-                await runtime.Endpoints.StopListenerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                agent = registration.Agent;
+                registration.Agent = null;
+            }
+
+            if (agent != null)
+            {
+                await StopAgentAsync(agent, registration.Spec.QueueName).ConfigureAwait(false);
             }
 
             registration.State = ListenerState.Pending;
@@ -889,6 +1206,140 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         {
             registration.Gate.Release();
         }
+    }
+
+    /// <summary>
+    ///     Stops a listener: the broker pushes no new message to it, and one that is already on its way is still handled
+    ///     (<see cref="EndConsumerAsync" />). Returns when the messages that are being handled are done, at the latest after
+    ///     <see cref="EndpointStopTimeout" />. A handler that runs longer keeps its open channel and is
+    ///     acknowledged on it when it ends: closing the channel would deliver its message again, and the RabbitMQ client
+    ///     would block the listening connection, and with it every queue of this process, until the handler returns.
+    /// </summary>
+    private async Task StopAgentAsync(ListeningAgent agent, string queueName)
+    {
+        var listener = agent.Listener;
+        var stop = DisposeAgentAsync(agent, queueName);
+        _ = AbandonLostChannelAsync(listener, stop, queueName);
+        try
+        {
+            await stop.WaitAsync(EndpointStopTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // A broker that did not answer may still push a message when it wakes up: it is handed back, not handled.
+            agent.LatchReceiver();
+            _logger.LogWarning(
+                "The stopped receive endpoint {Queue} is still handling messages after {Timeout}; they are finished in the " +
+                "background, beside the next registration of the queue", queueName, EndpointStopTimeout);
+        }
+    }
+
+    private async Task DisposeAgentAsync(ListeningAgent agent, string queueName)
+    {
+        var listener = agent.Listener;
+        try
+        {
+            await EndConsumerAsync(listener, agent.Uri).ConfigureAwait(false);
+            await agent.StopAndDrainAsync().ConfigureAwait(false);
+            await agent.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Stopping the listener of {Queue} failed", queueName);
+        }
+        finally
+        {
+            if (listener != null)
+            {
+                _listeners?.Ended(listener);
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Cancels the consumer of a listener and waits until the last message the broker pushed to it is being handled.
+    ///     Only then may the listener be stopped: a stopped one hands a message that still arrives back as a published copy,
+    ///     and when its channel closes before the original is acknowledged, the broker delivers the original as well.
+    ///     <para>
+    ///         <see cref="IListener.StopAsync" /> waits for the cancel-ok, because the queue has
+    ///         <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> (<see cref="BuildEndpoint" />). No message waits in this
+    ///         process behind a running one (<see cref="ConsumptionLimit" />), so the old handler starts nothing more than
+    ///         what was on its way. The wait ends when the channel is lost, and the client gives up on a broker that
+    ///         does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as long as that handler,
+    ///         like the stop that follows. The callers limit both together. Never end it by a look at the connection state of
+    ///         the listener, which can be wrong (<see cref="AbandonLostChannelAsync" />): the stop that follows would send a
+    ///         second cancel, and only one of the two gets its answer.
+    ///     </para>
+    /// </summary>
+    private async Task EndConsumerAsync(IListener? listener, Uri queue)
+    {
+        if (listener == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await listener.StopAsync().ConfigureAwait(false);
+            await Task.Delay(LastDeliveriesPause).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", queue);
+        }
+    }
+
+    /// <summary>
+    ///     A stopped listener that still waits for a handler must not come back: when its connection recovers, Wolverine
+    ///     rebuilds every listener that is not disposed, and this one would consume beside the current one and hand
+    ///     every message back. When the connection is lost there is nothing left to acknowledge on it, so it is disposed
+    ///     before the client recovers the connection (5 s after the loss).
+    ///     <para>
+    ///         The state of the connection decides, not that of the listener. The client reports the loss to the channels of a
+    ///         connection one after the other, and a handler that still runs on one of them holds up the others. When it
+    ///         ends, they are told about a loss they recovered from long ago, and Wolverine 7.4.2 reports them as not
+    ///         connected from then on. Disposing such a listener would close the channel under its handler, and the broker
+    ///         would deliver the message again.
+    ///     </para>
+    /// </summary>
+    private async Task AbandonLostChannelAsync(IListener? listener, Task stop, string queueName)
+    {
+        if (listener == null || _runtime is not { } runtime || _transport is not { } transport)
+        {
+            return;
+        }
+
+        var health = transport.BuildHealthCheck(runtime);
+        while (!stop.IsCompleted)
+        {
+            await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+            if (!stop.IsCompleted && await IsListeningConnectionLostAsync(health).ConfigureAwait(false))
+            {
+                try
+                {
+                    await listener.DisposeAsync().ConfigureAwait(false);
+                    _listeners?.Ended(listener);
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    _logger.LogDebug(e, "Disposing the lost listener of {Queue} failed", queueName);
+                }
+
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Wolverine's public health check of the transport names the state of the listening connection under this key. Check it on
+    ///     an upgrade: without it a stopped listener comes back after a lost connection (<c>EndpointRecoveryTests</c> fails).
+    /// </summary>
+    private const string ListeningConnectionAlive = "ListeningConnectionAlive";
+
+    private static async Task<bool> IsListeningConnectionLostAsync(WolverineTransportHealthCheck health)
+    {
+        var result = await health.CheckHealthAsync().ConfigureAwait(false);
+        return result.Data is { } data && data.TryGetValue(ListeningConnectionAlive, out var alive) && alive is false;
     }
 
     /// <summary>Declares the queue, its exchanges and bindings (an exclusive queue on the connection Wolverine consumes on).</summary>
@@ -975,12 +1426,14 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     // back with them, next to the ones a restart declares (every queue then has a consumer that receives and
                     // forgets). The host ends with the first failed round, so that nothing of it can recover; the next
                     // round that reaches the broker starts a new one.
-                    await FaultHostAsync(IsLoginRefused(e), cancellationToken).ConfigureAwait(false);
+                    await FaultHostAsync(IsLoginRefused(e) ? HostEnd.LoginRefused : HostEnd.BrokerNotReachable,
+                        cancellationToken).ConfigureAwait(false);
 
                     pause = IsLoginRefused(e) ? LoginRefusedPause : Next(pause);
                     continue;
                 }
 
+                await ReplaceHostWithLostListenersAsync(cancellationToken).ConfigureAwait(false);
                 if (_host == null)
                 {
                     await EnsureHostAsync(cancellationToken).ConfigureAwait(false);
@@ -1007,6 +1460,34 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 pause = Next(pause);
             }
         }
+    }
+
+    /// <summary>
+    ///     Ends the Wolverine host when the listener of a failed start could not be found and disposed
+    ///     (<see cref="_lostListeners" />): only the end of its connection removes it for certain. The same round starts the
+    ///     next host with all endpoints. This interrupts every queue of the process, and a run of another queue that takes
+    ///     longer than the drain timeout is delivered again, so the pause between two replacements doubles.
+    /// </summary>
+    private async Task ReplaceHostWithLostListenersAsync(CancellationToken cancellationToken)
+    {
+        string[] queues;
+        lock (_lock)
+        {
+            queues = _lostListeners.Order(StringComparer.Ordinal).ToArray();
+        }
+
+        if (queues.Length == 0 || Environment.TickCount64 < _nextHostReplacement)
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            "Replacing the event host, because the listener of a failed start was not found: {Queues}. The next replacement " +
+            "is at least {Pause} away", string.Join(", ", queues), _hostReplacementPause);
+        _nextHostReplacement = Environment.TickCount64 + (long)_hostReplacementPause.TotalMilliseconds;
+        _hostReplacementPause = TimeSpan.FromTicks(Math.Min(_hostReplacementPause.Ticks * 2, MaximumHostReplacementPause.Ticks));
+        Interlocked.Increment(ref _hostReplacements);
+        await FaultHostAsync(HostEnd.Replaced, cancellationToken).ConfigureAwait(false);
     }
 
     private void ReportBrokerFailure(Exception exception)
@@ -1052,14 +1533,22 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         return false;
     }
 
+    private enum HostEnd
+    {
+        LoginRefused,
+        BrokerNotReachable,
+        Replaced
+    }
+
     /// <summary>
     ///     The endpoints that received until the login was refused are faulted (one Error each, as the bus endpoints
-    ///     do), those of an unreachable broker are stopped (one Warning each, the bus endpoints retry for ever) and the
+    ///     do), those of an unreachable broker or a replaced host are stopped (one Warning each) and the
     ///     Wolverine host is stopped; the supervisor starts it again when the broker accepts the login.
     /// </summary>
-    private async Task FaultHostAsync(bool loginRefused, CancellationToken cancellationToken)
+    private async Task FaultHostAsync(HostEnd reason, CancellationToken cancellationToken)
     {
         IHost? host;
+        List<ListeningAgent> agents;
         List<string> faulted = [];
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -1072,9 +1561,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             _preparedSenders.Clear();
             lock (_lock)
             {
-                foreach (var registration in _registrations.Where(r => !r.Disposed))
+                agents = TakeAgents();
+                _lostListeners.Clear();
+                foreach (var registration in _registrations.Where(r => r.IsCurrent))
                 {
-                    registration.Endpoint = null;
                     if (registration.State == ListenerState.Running)
                     {
                         faulted.Add(registration.Spec.QueueName);
@@ -1091,13 +1581,17 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
         foreach (var queue in faulted)
         {
-            if (loginRefused)
+            switch (reason)
             {
-                _logger.LogError("Receive endpoint faulted: {Queue} (broker login refused)", queue);
-            }
-            else
-            {
-                _logger.LogWarning("Receive endpoint stopped: {Queue} (broker not reachable)", queue);
+                case HostEnd.LoginRefused:
+                    _logger.LogError("Receive endpoint faulted: {Queue} (broker login refused)", queue);
+                    break;
+                case HostEnd.BrokerNotReachable:
+                    _logger.LogWarning("Receive endpoint stopped: {Queue} (broker not reachable)", queue);
+                    break;
+                default:
+                    _logger.LogWarning("Receive endpoint stopped: {Queue} (event host replaced)", queue);
+                    break;
             }
         }
 
@@ -1108,17 +1602,18 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
         try
         {
+            UseHostDrainTimeout(host);
+            // The connection is gone, so a running handler cannot acknowledge any more: only a short wait for it. A host that
+            // is replaced still has its connection.
+            var drain = reason == HostEnd.Replaced ? HostDrainTimeout : TimeSpan.FromSeconds(5);
+            await Task.WhenAny(DrainAgentsAsync(agents), Task.Delay(drain, cancellationToken)).ConfigureAwait(false);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
-            await host.StopAsync(timeout.Token).ConfigureAwait(false);
+            await EndHostAsync(host, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             _logger.LogDebug(e, "Stopping the event host after the refused login failed");
-        }
-        finally
-        {
-            host.Dispose();
         }
     }
 
@@ -1142,12 +1637,12 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         lock (_lock)
         {
             volatileQueues = _registrations
-                .Where(r => r.State == ListenerState.Running && r.Endpoint != null && !r.Disposed &&
+                .Where(r => r.State == ListenerState.Running && r.Agent != null && r.IsCurrent &&
                             (r.Spec.Exclusive || r.Spec.AutoDelete || !r.Spec.Durable))
                 .ToArray();
         }
 
-        HashSet<Uri>? notConsuming = volatileQueues.Any(r => r.Spec.Exclusive) ? ListenersNotConsuming() : [];
+        var notConsuming = ListenersNotConsuming(volatileQueues.Where(r => r.Spec.Exclusive).ToArray());
         foreach (var registration in volatileQueues)
         {
             if (registration.Spec.Exclusive && notConsuming == null)
@@ -1166,7 +1661,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             }
             else if (registration.Spec.Exclusive)
             {
-                if (!notConsuming!.Contains(registration.Endpoint!.Uri))
+                if (!notConsuming!.Contains(registration))
                 {
                     registration.NotConsumingRounds = 0;
                     continue;
@@ -1195,7 +1690,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
             try
             {
-                await StopListenerAsync(registration, cancellationToken).ConfigureAwait(false);
+                await StopListenerAsync(registration).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -1209,14 +1704,13 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     }
 
     /// <summary>
-    ///     The listeners whose transport channel does not consume right now (Disconnected or Reconnecting), from
-    ///     Wolverine's public endpoint health. A listener that reports no connection state (Unknown) is left alone.
+    ///     The registrations whose transport channel does not consume right now (Disconnected or Reconnecting), as their
+    ///     listener reports it. A listener that reports no connection state (Unknown) is left alone.
     ///     Null when the health cannot be read: the caller then probes the exclusive queues for that round.
     /// </summary>
-    private HashSet<Uri>? ListenersNotConsuming()
+    private HashSet<ListenerRegistration>? ListenersNotConsuming(IReadOnlyCollection<ListenerRegistration> registrations)
     {
-        var runtime = _runtime;
-        if (runtime == null)
+        if (registrations.Count == 0)
         {
             return [];
         }
@@ -1224,11 +1718,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         try
         {
             BeforeEndpointHealthRead?.Invoke();
-            var notConsuming = runtime.Endpoints.CollectEndpointHealth()
-                .Where(h => h.Direction == EndpointDirection.Listening &&
-                            h.ConnectionState is TransportConnectionState.Disconnected
-                                or TransportConnectionState.Reconnecting)
-                .Select(h => h.Uri)
+            var notConsuming = registrations
+                .Where(r => r.Agent?.Listener is IReportConnectionState
+                {
+                    ConnectionState: TransportConnectionState.Disconnected or TransportConnectionState.Reconnecting
+                })
                 .ToHashSet();
             _endpointHealthFailing = false;
             return notConsuming;
@@ -1340,7 +1834,7 @@ internal enum ListenerState
     Faulted
 }
 
-internal sealed class ListenerRegistration(ListenerSpec spec)
+internal sealed class ListenerRegistration(ListenerSpec spec, SemaphoreSlim? gate = null)
 {
     public ListenerSpec Spec { get; } = spec;
 
@@ -1350,12 +1844,19 @@ internal sealed class ListenerRegistration(ListenerSpec spec)
 
     public bool Disposed { get; set; }
 
-    public RabbitMqQueue? Endpoint { get; set; }
+    /// <summary>A later registration took the queue over: this one neither starts again nor counts for the health.</summary>
+    public bool Superseded { get; set; }
+
+    public bool IsCurrent => !Disposed && !Superseded;
+
+    /// <summary>The listener of this registration while it runs; belongs to the Wolverine host that runs now.</summary>
+    public ListeningAgent? Agent { get; set; }
 
     /// <summary>Rounds in a row in which the listener of this (exclusive) queue did not consume (supervisor only).</summary>
     public int NotConsumingRounds { get; set; }
 
-    public SemaphoreSlim Gate { get; } = new(1, 1);
+    /// <summary>One start or stop at a time; shared by the registrations of the same queue.</summary>
+    public SemaphoreSlim Gate { get; } = gate ?? new SemaphoreSlim(1, 1);
 
     public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }

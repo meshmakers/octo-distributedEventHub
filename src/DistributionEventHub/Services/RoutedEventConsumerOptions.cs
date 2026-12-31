@@ -6,14 +6,14 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Services;
 /// </summary>
 /// <remarks>
 ///     None of these options is a RabbitMQ queue argument: prefetch is channel QoS, the concurrency limit
-///     is enforced by MassTransit in-process, and coalescing is decided per delivery. They can therefore be
+///     is the dispatch concurrency of the consuming channel, and coalescing is decided per delivery. They can therefore be
 ///     applied to an already existing durable queue without redeclaring it (no <c>PRECONDITION_FAILED</c>)
 ///     and without a queue migration.
 /// </remarks>
 public sealed record RoutedEventConsumerOptions
 {
     /// <summary>
-    ///     The legacy behaviour: MassTransit's default prefetch and concurrency, every message is handled.
+    ///     The default prefetch count and concurrency (see the options), every message is handled.
     /// </summary>
     public static RoutedEventConsumerOptions Default { get; } = new();
 
@@ -30,14 +30,15 @@ public sealed record RoutedEventConsumerOptions
     };
 
     /// <summary>
-    ///     Number of unacknowledged messages the broker pushes to this consumer. <c>null</c> keeps the
-    ///     MassTransit default (processor count × 2).
+    ///     Number of unacknowledged messages the broker pushes to this consumer. <c>null</c> means the
+    ///     <see cref="ConcurrentMessageLimit" /> when one is set, else the default (processor count × 2, at least 16, as
+    ///     under MassTransit 8.5.12). With both options set the smaller one applies to both.
     /// </summary>
     public int? PrefetchCount { get; init; }
 
     /// <summary>
-    ///     Number of messages handled concurrently. <c>null</c> keeps the MassTransit default (equal to the
-    ///     prefetch count).
+    ///     Number of messages handled concurrently. <c>null</c> means as many as the prefetch count. With more than one
+    ///     the messages are not handled in the order of the queue.
     /// </summary>
     public int? ConcurrentMessageLimit { get; init; }
 
