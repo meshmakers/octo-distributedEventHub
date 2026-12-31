@@ -131,9 +131,9 @@ until a release assigns the version.
 - **AB#11889** — Events that wait in a durable queue survive a restart of RabbitMQ again. Since AB#11755 the hub sent them
   as transient (`delivery_mode` 1), so the broker dropped them without an error; MassTransit sent them as persistent. Now
   every event is persistent, whether sent to a queue, published or sent to a topic exchange, and also when it is handed
-  back to its queue or moved to the error queue. Commands and schedules were persistent all along. Events sent as
-  transient by an earlier version stay transient until they are handled (`EventPersistenceTests`,
-  `EventBrokerRestartTests`).
+  back to its queue or moved to the error queue. Commands and schedules were persistent all along. Events that an
+  earlier version sent as transient and that still wait in a queue stay transient there, so a restart of RabbitMQ still
+  drops them (`EventPersistenceTests`, `EventBrokerRestartTests`).
 
 ### Known limitations
 

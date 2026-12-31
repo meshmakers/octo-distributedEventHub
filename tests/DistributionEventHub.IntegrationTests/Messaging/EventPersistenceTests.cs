@@ -13,8 +13,9 @@ using Xunit;
 namespace Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Messaging;
 
 /// <summary>
-///     Every message the hub publishes is persistent (<c>delivery_mode</c> 2), whichever way it takes: a durable queue
+///     Events, commands and schedules are persistent (<c>delivery_mode</c> 2), whichever way they take: a durable queue
 ///     alone keeps nothing over a restart of the broker. The messages are read from the queue as they lie in the broker.
+///     Answers and faults of commands are transient on purpose and not covered here.
 /// </summary>
 [Collection("RabbitMQ")]
 [Trait("Category", "Integration")]
@@ -60,7 +61,8 @@ public sealed class EventPersistenceTests(RabbitMqFixture rabbitMq) : IAsyncLife
 
     /// <summary>
     ///     A message handed back is no redelivery of the broker: Wolverine publishes a copy and acknowledges the original.
-    ///     The original is persistent here, published by hand, so only the copy can be transient.
+    ///     The original is persistent here, published by hand, so only the copy can be transient. The hub always connects as
+    ///     the core user: the restricted adapter user may not publish the copy to the default exchange, so there is none.
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -75,7 +77,7 @@ public sealed class EventPersistenceTests(RabbitMqFixture rabbitMq) : IAsyncLife
             {
                 config.AddRoutedEventConsumer<ShutdownBroadcastConsumer, ShutdownBroadcast>("handed-back");
             }
-        });
+        }, asCoreUser: true);
         hub.GetRequiredService<WolverineMessagingHost>().MarkStopping();
         var body = MassTransitEnvelopeCodec.WriteMessage(new ShutdownRouted { Id = "kept" },
             [MassTransitEnvelopeCodec.Urn(typeof(ShutdownRouted))], Guid.NewGuid().ToString());
@@ -146,8 +148,9 @@ public sealed class EventPersistenceTests(RabbitMqFixture rabbitMq) : IAsyncLife
         hub.GetRequiredService<IDistributionEventHubService>();
 
     private Task<ServiceProvider> StartHubAsync(ShutdownLedger? ledger = null,
-        Action<IDistributionEventHubConfiguration>? register = null) =>
-        PersistenceHub.StartAsync(rabbitMq.Host, rabbitMq.Port, rabbitMq.Username, rabbitMq.Password, _prefix, ledger, register);
+        Action<IDistributionEventHubConfiguration>? register = null, bool asCoreUser = false) =>
+        PersistenceHub.StartAsync(rabbitMq.Host, rabbitMq.Port, asCoreUser ? rabbitMq.CoreUsername : rabbitMq.Username,
+            asCoreUser ? rabbitMq.CorePassword : rabbitMq.Password, _prefix, ledger, register);
 
     /// <summary>A durable queue on an exchange of the hub, declared as the hub declares it.</summary>
     private Task<string> BindQueueAsync(string exchange, string type = ExchangeType.Fanout, string routingKey = "") =>
