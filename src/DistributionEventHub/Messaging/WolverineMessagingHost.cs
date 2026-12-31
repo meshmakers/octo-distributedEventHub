@@ -812,7 +812,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             // The interop sets the endpoint's serializer when the mapper is built. A sender endpoint created at runtime
             // builds it only with its sending agent, after the first envelope took the default JSON serializer; build it
             // now and keep it, so the first message already carries the MassTransit envelope.
-            endpoint.EnvelopeMapper = endpoint.BuildMapper(runtime);
+            endpoint.EnvelopeMapper = new PersistentEnvelopeMapper(endpoint.BuildMapper(runtime));
             _preparedSenders[endpoint.Uri] = 0;
         }
     }
@@ -1070,16 +1070,17 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             }
         }
 
+        // Built anew with every registration, so that no message type of an earlier one stays.
+        var mapper = new RabbitMqEnvelopeMapper(queue, runtime);
+        mapper.InteropWithMassTransit(i => i.UseSystemTextJsonForSerialization());
         if (spec.AdditionalHandlers.Count == 0)
         {
-            queue.UseMassTransitInterop(i => i.UseSystemTextJsonForSerialization());
+            mapper.ReceivesMessage(spec.MessageType);
         }
         else
         {
             // Several message types on one queue: the mapper names the type of each message from the envelope.
             var typeReader = new MassTransitMessageTypeReader(spec.AllHandlers.Select(h => h.MessageType));
-            var mapper = new RabbitMqEnvelopeMapper(queue, runtime);
-            mapper.InteropWithMassTransit(i => i.UseSystemTextJsonForSerialization());
             mapper.MapIncomingProperty(x => x.MessageType!, (envelope, _) =>
             {
                 if (envelope.Data is { } data && typeReader.Read(data) is { } name)
@@ -1087,8 +1088,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     envelope.MessageType = name;
                 }
             });
-            queue.EnvelopeMapper = mapper;
         }
+
+        // A message that is handed back is published again through the mapper of its queue.
+        queue.EnvelopeMapper = new PersistentEnvelopeMapper(mapper);
 
         // Set with every registration, so that no value of an earlier one stays. The endpoint is inline: a message is handled
         // inside the delivery of the channel, so the dispatch concurrency of the channel decides how many run at once

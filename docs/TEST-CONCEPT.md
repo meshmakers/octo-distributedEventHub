@@ -37,6 +37,9 @@ developer's local broker.
 - `Messaging/EndpointRecoveryTests.cs` breaks its broker, so every test starts a container of its own
   (`Fixtures/ThrowawayRabbitMq.cs`). Stopping the broker does **not** make an endpoint give up; changing the user's
   password and closing the connections does. Its users are its own, so `OCTO_DEH_IT_AS_ADAPTER` does not apply.
+- `EventBrokerRestartTests` (in `Messaging/EventPersistenceTests.cs`) stops and starts a broker of its own the same way and
+  counts the waiting events. A transient message sent by hand is the control: it must be gone, otherwise the restart
+  proves nothing.
 - With `OCTO_DEH_IT_AS_ADAPTER=1` the whole suite connects as the restricted adapter user instead of `guest`; every test
   that uses no `octo::method::` name must still pass. Run it once for a new endpoint, binding or publish
   (`AGENTS.md`, `docs/command-endpoints.md`).

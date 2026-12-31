@@ -128,6 +128,12 @@ until a release assigns the version.
   `max(processor count × 2, 16)` messages at once. The broker pushes no more messages than are handled at once, so none
   waits in a process behind a long run. Consumers with a limit of 1 and `RoutedEventConsumerOptions.LatestOnly` stay
   serial (`EndpointReconnectTests`, `ConsumptionLimitTests`).
+- **AB#11889** — Events that wait in a durable queue survive a restart of RabbitMQ again. Since AB#11755 the hub sent them
+  as transient (`delivery_mode` 1), so the broker dropped them without an error; MassTransit sent them as persistent. Now
+  every event is persistent, whether sent to a queue, published or sent to a topic exchange, and also when it is handed
+  back to its queue or moved to the error queue. Commands and schedules were persistent all along. Events that an
+  earlier version sent as transient and that still wait in a queue stay transient there, so a restart of RabbitMQ still
+  drops them (`EventPersistenceTests`, `EventBrokerRestartTests`).
 
 ### Known limitations
 

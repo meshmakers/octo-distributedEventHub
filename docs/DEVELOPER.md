@@ -991,6 +991,36 @@ and without the `ready` tag on purpose: a broker outage must not take a service 
 A hub that is not started reports Unhealthy with `data.Started = false` and an empty `Endpoints` (consumers such as the
 adapter's `MessageEndpointMonitor` do not judge it as an outage).
 
+### Persistent messages
+
+A durable queue comes back after a restart of the broker, but only the messages marked as persistent (`delivery_mode` 2)
+come back in it. The hub marks every event as persistent, as MassTransit did:
+
+| Message | Marked by |
+|---|---|
+| `SendAsync`, `PublishAsync`, `SendToExchangeAsync`, a message moved to `<queue>_error` | `PersistentEnvelopeMapper` of the sending endpoint (`WolverineMessagingHost.PrepareSender`) |
+| A message Wolverine hands back to its queue: it publishes a copy to the default exchange and acknowledges the original | `PersistentEnvelopeMapper` of the queue (`WolverineMessagingHost.BuildEndpoint`) |
+| Command, creation or cancellation of a schedule | the hub's own AMQP code (`MassTransitEnvelopeCodec.Properties`); `CommandSendOptions.Persistent = false` sends a transient command |
+| Tick of a schedule | `ScheduledMessagePublisher.SendScheduledAsync` |
+
+The answer and the fault of a command are transient on purpose (`CommandConsumerHost`): the reply queue of the requester
+is exclusive and goes with its connection anyway.
+
+The restricted adapter user may not publish to the default exchange, so the broker refuses the copy of a message that is
+handed back. The original then stays unacknowledged with the mark it was sent with, and the broker delivers it again when
+the listener stops.
+
+There is no option to send a transient event. Events are still lost with a queue that does not survive the broker:
+exclusive or not durable, such as the service queue of an instance that receives the broadcasts.
+
+Wolverine's sender marks a message only when its endpoint runs in `EndpointMode.Durable`. The hub does not use that mode,
+because it also turns on Wolverine's outbox. The sender calls the envelope mapper after it set the mark, so the mapper
+has the last word (read in WolverineFx.RabbitMQ 7.4.2, `RabbitMqSender`). An endpoint added to the event host needs the
+mapper as well.
+
+Tests: `EventPersistenceTests` (the mark of every way to send, read from the queue) and `EventBrokerRestartTests` (the
+broker restarts while events wait; none is lost).
+
 ### Event queues that go away while the broker runs
 
 A queue that goes away with its connection (exclusive, auto-delete or not durable) is not declared again by Wolverine
