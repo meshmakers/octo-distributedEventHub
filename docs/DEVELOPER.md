@@ -252,8 +252,9 @@ permission and apply to an existing queue (`ConsumptionLimit`).
 An endpoint registered through `IEventHubControl` can be stopped (`EndpointHandle.DisposeAsync`) and registered again on
 the same queue in a running process, also with other options or another message type. Only the last registration counts:
 
-- `DisposeAsync` cancels the consumer. Messages that were not started go back to the queue and wait there for the next
-  registration.
+- `DisposeAsync` cancels the consumer and waits until the broker has confirmed it, then 50 ms more
+  (`WolverineMessagingHost.LastDeliveriesPause`). A message that was already on its way is still handled by the old
+  handler; the others wait in the queue for the next registration.
 - Messages that are being handled finish in the old handler and are acknowledged once. `DisposeAsync` waits for them for
   up to 30 s, and so does the start of the next registration of the queue.
 - A run that takes longer goes on in the background on its own channel, **beside** the new registration (also when that
@@ -264,6 +265,17 @@ the same queue in a running process, also with other options or another message 
 
 Messages of another type that still wait in the queue are read as the type registered last; give another message type a
 queue of its own when messages may be left. Tests: `EndpointReconnectTests`, `ConsumptionLimitTests`.
+
+**Why the stop waits before it closes the listener** (`WolverineMessagingHost.EndConsumerAsync`, also when the whole hub
+stops). A stopped Wolverine listener does not run a message that still arrives: it publishes a copy to the queue and
+acknowledges the original afterwards. When its channel closes in between, the broker delivers the original again, and the
+message runs twice. The confirmation of the broker (cancel-ok) alone is not enough, because with parallel dispatch it can
+overtake a delivery. The 50 ms are a reserve, not a proof: no public API of Wolverine 7.4.2 or RabbitMQ.Client 7.2 tells
+whether a delivery is still between dispatcher and handler. The wait ends early when the channel is lost, and the client
+gives up on a broker that does not answer after 20 s; the 30 s above hold for all of it together. When the connection is
+lost or the broker does not answer in that moment, a message can still be delivered twice, as with every lost connection.
+On an upgrade of Wolverine check `InlineReceiver` and `RabbitMqListener.StopAsync` again. Tests: `QuickRedeployTests`; its
+sweep over all kinds of endpoints runs only on purpose (`docs/TEST-CONCEPT.md`).
 
 ### 3. Command Client (Request/Response)
 

@@ -107,6 +107,26 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     /// </summary>
     internal TimeSpan EndpointStopTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    ///     How long a stopping listener stays open after the broker confirmed the end of its consumer (cancel-ok).
+    ///     <para>
+    ///         Why: messages of a queue are dispatched in parallel, so the cancel-ok can overtake a delivery that a dispatcher
+    ///         took just before and that has not reached the receiver yet. When the listener closes in that moment, Wolverine
+    ///         publishes a copy of the message and cannot acknowledge the original any more: the broker delivers both.
+    ///     </para>
+    ///     <para>
+    ///         This is a reserve, not a proof. The way from the dispatcher to the receiver is a few synchronous calls
+    ///         (microseconds; a pause of the whole process stops this wait as well), and neither Wolverine 7.4.2 nor
+    ///         RabbitMQ.Client 7.2 tells through its public API whether a delivery is on it. Measured with stops aimed at
+    ///         arriving messages: without this pause 14 of 500 messages of parallel endpoints ran twice, with it 0 of 6600 on
+    ///         all kinds of endpoints (<c>QuickRedeployTests</c>).
+    ///     </para>
+    /// </summary>
+    internal static readonly TimeSpan LastDeliveriesPause = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>How often a stop that waits for the cancel-ok looks whether the channel it would arrive on is lost.</summary>
+    private static readonly TimeSpan LostChannelCheckPause = TimeSpan.FromMilliseconds(250);
+
     private readonly IOptions<BrokerTransportOptions> _transportOptions;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger _logger;
@@ -356,6 +376,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         {
             try
             {
+                await EndConsumerAsync(agent.Listener, agent.Uri).ConfigureAwait(false);
                 await agent.StopAndDrainAsync().ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -1080,6 +1101,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         var limit = ConsumptionLimit.For(spec.PrefetchCount, spec.ConcurrentMessageLimit, Environment.ProcessorCount);
         queue.PreFetchCount = limit;
         queue.ConsumerDispatchConcurrency = limit;
+        // The stop of the listener waits for the cancel-ok of the broker (EndConsumerAsync).
         queue.DrainWaitForPrefetch = true;
 
         foreach (var messageHandler in spec.AllHandlers)
@@ -1190,16 +1212,14 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     }
 
     /// <summary>
-    ///     Stops a listener: it takes no new message, and what was pushed to this process but not started goes back to the
-    ///     queue. Returns when the messages that are being handled are done, at the latest after
+    ///     Stops a listener: the broker pushes no new message to it, and one that is already on its way is still handled
+    ///     (<see cref="EndConsumerAsync" />). Returns when the messages that are being handled are done, at the latest after
     ///     <see cref="EndpointStopTimeout" />. A handler that runs longer keeps its open channel and is
     ///     acknowledged on it when it ends: closing the channel would deliver its message again, and the RabbitMQ client
     ///     would block the listening connection, and with it every queue of this process, until the handler returns.
     /// </summary>
     private async Task StopAgentAsync(ListeningAgent agent, string queueName)
     {
-        // Without this the stop would first let the old consumer handle everything that was prefetched.
-        ((RabbitMqQueue)agent.Endpoint).DrainWaitForPrefetch = false;
         var listener = agent.Listener;
         var stop = DisposeAgentAsync(agent, queueName);
         _ = AbandonLostChannelAsync(listener, stop, queueName);
@@ -1220,6 +1240,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         var listener = agent.Listener;
         try
         {
+            await EndConsumerAsync(listener, agent.Uri).ConfigureAwait(false);
             await agent.StopAndDrainAsync().ConfigureAwait(false);
             await agent.DisposeAsync().ConfigureAwait(false);
         }
@@ -1237,6 +1258,55 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     }
 
     /// <summary>
+    ///     Cancels the consumer of a listener and waits until the last message the broker pushed to it is being handled.
+    ///     Only then may the listener be stopped: a stopped one hands a message that still arrives back as a published copy,
+    ///     and when its channel closes before the original is acknowledged, the broker delivers the original as well.
+    ///     <para>
+    ///         <see cref="IListener.StopAsync" /> waits for the cancel-ok, because the queue has
+    ///         <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> (<see cref="BuildEndpoint" />). No message waits in this
+    ///         process behind a running one (<see cref="ConsumptionLimit" />), so the old handler starts nothing more than
+    ///         what was on its way. The wait ends early when the channel is lost, and the client gives up on a
+    ///         broker that does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as long as
+    ///         that handler, like the stop that follows; the callers limit both together.
+    ///     </para>
+    /// </summary>
+    private async Task EndConsumerAsync(IListener? listener, Uri queue)
+    {
+        if (listener == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var cancelled = listener.StopAsync().AsTask();
+            while (!cancelled.IsCompleted && !IsLost(listener))
+            {
+                await Task.WhenAny(cancelled, Task.Delay(LostChannelCheckPause)).ConfigureAwait(false);
+            }
+
+            if (!cancelled.IsCompleted)
+            {
+                // No cancel-ok arrives any more; the broker delivers again what is not acknowledged.
+                _ = cancelled.ContinueWith(
+                    t => _logger.LogDebug(t.Exception, "Cancelling the consumer of the lost listener of {Queue} failed", queue),
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                return;
+            }
+
+            await cancelled.ConfigureAwait(false);
+            await Task.Delay(LastDeliveriesPause).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", queue);
+        }
+    }
+
+    private static bool IsLost(IListener listener) =>
+        listener is IReportConnectionState { ConnectionState: not TransportConnectionState.Connected };
+
+    /// <summary>
     ///     A stopped listener that still waits for a handler must not come back: when its connection recovers, Wolverine
     ///     rebuilds every listener that is not disposed, and this one would consume beside the current one and hand
     ///     every message back. When its channel is lost there is nothing left to acknowledge on it, so it is disposed before
@@ -1247,8 +1317,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         while (!stop.IsCompleted)
         {
             await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
-            if (!stop.IsCompleted &&
-                listener is IReportConnectionState { ConnectionState: not TransportConnectionState.Connected })
+            if (!stop.IsCompleted && listener != null && IsLost(listener))
             {
                 try
                 {

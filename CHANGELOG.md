@@ -112,6 +112,9 @@ until a release assigns the version.
   - A run longer than 30 s at the stop of its endpoint keeps its channel until it ends and is acknowledged once, beside
     the next registration of the queue. Before, the stop closed the channel under it, so the broker delivered the message
     again.
+  - A message that arrives while an endpoint or the whole hub stops is handled once. The stop waits for the broker's
+    confirmation that the consumer ended, and 50 ms for deliveries that are already on their way, before it closes the
+    listener (`QuickRedeployTests`). A stop therefore takes at least 50 ms.
   - A queue registered twice without a stop belongs to the last registration for good; the earlier one neither starts
     again nor counts for the health check.
   - Tests: `EndpointReconnectTests`, `EndpointRecoveryTests`.
