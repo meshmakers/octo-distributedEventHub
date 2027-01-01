@@ -373,7 +373,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         {
             try
             {
-                await EndConsumerAsync(agent.Listener, agent.Uri).ConfigureAwait(false);
+                await EndConsumerAsync(agent.Listener, agent.Endpoint).ConfigureAwait(false);
                 await agent.StopAndDrainAsync().ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -1101,8 +1101,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         var limit = ConsumptionLimit.For(spec.PrefetchCount, spec.ConcurrentMessageLimit, Environment.ProcessorCount);
         queue.PreFetchCount = limit;
         queue.ConsumerDispatchConcurrency = limit;
-        // The stop of the listener waits for the cancel-ok of the broker (EndConsumerAsync).
-        queue.DrainWaitForPrefetch = true;
+        // Off while the listener runs. After a lost connection Wolverine stops and rebuilds its listeners one after the other,
+        // and on a recovered channel no cancel-ok reaches the consumer: with DrainTimeout infinite the wait for it would
+        // never end, and every queue behind would stay without a consumer. Only our own stop waits (EndConsumerAsync).
+        queue.DrainWaitForPrefetch = false;
 
         foreach (var messageHandler in spec.AllHandlers)
         {
@@ -1242,7 +1244,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         var listener = agent.Listener;
         try
         {
-            await EndConsumerAsync(listener, agent.Uri).ConfigureAwait(false);
+            await EndConsumerAsync(listener, agent.Endpoint).ConfigureAwait(false);
             await agent.StopAndDrainAsync().ConfigureAwait(false);
             await agent.DisposeAsync().ConfigureAwait(false);
         }
@@ -1264,21 +1266,31 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///     Only then may the listener be stopped: a stopped one hands a message that still arrives back as a published copy,
     ///     and when its channel closes before the original is acknowledged, the broker delivers the original as well.
     ///     <para>
-    ///         <see cref="IListener.StopAsync" /> waits for the cancel-ok, because the queue has
-    ///         <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> (<see cref="BuildEndpoint" />). No message waits in this
-    ///         process behind a running one (<see cref="ConsumptionLimit" />), so the old handler starts nothing more than
-    ///         what was on its way. The wait ends when the channel is lost, and the client gives up on a broker that
+    ///         <see cref="IListener.StopAsync" /> waits for the cancel-ok, because
+    ///         <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> is switched on here. The next registration of the queue starts
+    ///         after this stop and switches it off again (<see cref="BuildEndpoint" />). When the connection is lost meanwhile,
+    ///         <see cref="AbandonLostChannelAsync" /> takes the listener away before Wolverine could rebuild it and wait as
+    ///         well.
+    ///     </para>
+    ///     <para>
+    ///         No message waits in this process behind a running one (<see cref="ConsumptionLimit" />), so the old handler
+    ///         starts nothing more than what was on its way. The wait ends when the channel is lost, and the client gives up on a broker that
     ///         does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as long as that handler,
     ///         like the stop that follows. The callers limit both together. Never end it by a look at the connection state of
     ///         the listener, which can be wrong (<see cref="AbandonLostChannelAsync" />): the stop that follows would send a
     ///         second cancel, and only one of the two gets its answer.
     ///     </para>
     /// </summary>
-    private async Task EndConsumerAsync(IListener? listener, Uri queue)
+    private async Task EndConsumerAsync(IListener? listener, Endpoint endpoint)
     {
         if (listener == null)
         {
             return;
+        }
+
+        if (endpoint is RabbitMqQueue queue)
+        {
+            queue.DrainWaitForPrefetch = true;
         }
 
         try
@@ -1288,7 +1300,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", queue);
+            _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", endpoint.Uri);
         }
     }
 

@@ -134,6 +134,10 @@ until a release assigns the version.
   back to its queue or moved to the error queue. Commands and schedules were persistent all along. Events that an
   earlier version sent as transient and that still wait in a queue stay transient there, so a restart of RabbitMQ still
   drops them (`EventPersistenceTests`, `EventBrokerRestartTests`).
+- **AB#11888** — After a lost connection to the broker every event queue of the process has its consumer back within
+  seconds, also while a handler of another queue still runs. Since AB#11876 the rebuild of the first listener waited
+  without a limit for a confirmation that never came, so the event queues could stay without a consumer until the process
+  restarted. The hub now waits for that confirmation only when it stops an endpoint itself (`QueueRecoveryTests`).
 
 ### Known limitations
 
