@@ -156,6 +156,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private long _nextHostReplacement;
     private int _hostReplacements;
 
+    /// <summary>Used by the supervisor only.</summary>
+    private readonly LostConnectionWatch _lostConnection = new();
+    private int _connectionReplacements;
+
     /// <summary>
     ///     Cancelled by <see cref="StopAsync" /> before it waits for the gate: ends a start of the Wolverine host that is
     ///     still waiting for a broker that cannot be reached (Wolverine retries the broker 20 times, 5 s apart, and
@@ -265,6 +269,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                         f.Password = factory.Password;
                         f.Ssl = factory.Ssl;
                         f.ClientProvidedName = factory.ClientProvidedName;
+                        // The client restores only the connection, Wolverine alone rebuilds its listeners on it. With the
+                        // client's own recovery a queue got its old consumer back first, and closing that one again could
+                        // end the new connection; a lost exclusive queue failed the recovery, whose abort then waited
+                        // for running handlers. Such a queue is declared again by Wolverine or RestartLostQueuesAsync.
+                        f.TopologyRecoveryEnabled = false;
                     }).DisableSystemRequestReplyQueueDeclaration().DisableDeadLetterQueueing()
                         // A send returns when the broker took the message (as MassTransit's publish confirms did):
                         // without it a message published on a channel that just died is lost without an error.
@@ -703,6 +712,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     /// <summary>How often the Wolverine host was replaced because the listener of a failed start was not found (for the tests).</summary>
     internal int HostReplacements => Volatile.Read(ref _hostReplacements);
+
+    /// <summary>How often the Wolverine host was replaced because its listening connection stayed dead (for the tests).</summary>
+    internal int ConnectionReplacements => Volatile.Read(ref _connectionReplacements);
 
     /// <summary>
     ///     A test sets it to false before the start: the listener of a failed start is then not found, as after an upgrade of
@@ -1585,10 +1597,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     ReportBrokerFailure(e);
+                    _lostConnection.Reset();
                     // A refused login: Wolverine would try its connections again and again with it, one probe per round.
-                    // An unreachable broker: the connections of this host recover by themselves and take their old consumers
-                    // back with them, next to the ones a restart declares (every queue then has a consumer that receives and
-                    // forgets). The host ends with the first failed round, so that nothing of it can recover; the next
+                    // An unreachable broker: the connections of this host recover by themselves, and Wolverine rebuilds its
+                    // consumers on them, next to the ones a restart declares (every queue then has a consumer that receives
+                    // and forgets). The host ends with the first failed round, so that nothing of it can recover; the next
                     // round that reaches the broker starts a new one.
                     await FaultHostAsync(IsLoginRefused(e) ? HostEnd.LoginRefused : HostEnd.BrokerNotReachable,
                         cancellationToken).ConfigureAwait(false);
@@ -1597,6 +1610,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     continue;
                 }
 
+                var connectionLost = await IsConnectionOfTheHostLostAsync().ConfigureAwait(false);
+                await ReplaceHostWithDeadConnectionAsync(connectionLost, cancellationToken).ConfigureAwait(false);
                 await ReplaceHostWithLostListenersAsync(cancellationToken).ConfigureAwait(false);
                 if (_host == null)
                 {
@@ -1604,7 +1619,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 }
 
                 _brokerProblem = null;
-                await RestartLostQueuesAsync(cancellationToken).ConfigureAwait(false);
+                await RestartLostQueuesAsync(connectionLost, cancellationToken).ConfigureAwait(false);
                 await StartPendingAsync(cancellationToken).ConfigureAwait(false);
                 Interlocked.Increment(ref _supervisorRounds);
                 pause = Problem == null ? roundPause : Next(pause);
@@ -1624,6 +1639,30 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 pause = Next(pause);
             }
         }
+    }
+
+    private async Task<bool> IsConnectionOfTheHostLostAsync() =>
+        _host != null && _connectionHealth is { } health &&
+        await IsListeningConnectionLostAsync(health).ConfigureAwait(false);
+
+    /// <summary>
+    ///     Ends the Wolverine host when its listening connection stays dead although this round reached the broker
+    ///     (<see cref="LostConnectionWatch" />). The same round starts the next host with all endpoints. A handler that
+    ///     still runs is not cancelled and is waited for only briefly (<see cref="FaultHostAsync" />): it cannot
+    ///     acknowledge its message any more, and the broker has already put that back into the queue.
+    /// </summary>
+    private async Task ReplaceHostWithDeadConnectionAsync(bool connectionLost, CancellationToken cancellationToken)
+    {
+        if (!_lostConnection.Observe(connectionLost, TimeSpan.FromMilliseconds(Environment.TickCount64)))
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            "Replacing the event host, because its listening connection has been dead for at least {Limit} although the " +
+            "broker can be reached", LostConnectionWatch.Limit);
+        Interlocked.Increment(ref _connectionReplacements);
+        await FaultHostAsync(HostEnd.ConnectionDead, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1701,6 +1740,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     {
         LoginRefused,
         BrokerNotReachable,
+        ConnectionDead,
         Replaced
     }
 
@@ -1783,7 +1823,8 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     /// <summary>
     ///     A queue that goes away with its connection (auto-delete, exclusive, non-durable) is gone while the broker keeps
-    ///     running: when the listening connection is lost and recovered, Wolverine's consumer does not declare it again.
+    ///     running: when the listening connection is lost and recovered, Wolverine's consumer does not declare it again
+    ///     (an exclusive auto-delete queue it does, but without the exchange of the queue, so that fails as well).
     ///     The supervisor restarts the endpoint of such a queue, which declares queue and bindings again.
     ///     A non-exclusive queue is looked for every round with a passive declare from the probe connection (a missing
     ///     queue answers 404). An exclusive queue is never looked for that way: it belongs to Wolverine's listening
@@ -1795,7 +1836,12 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///     exclusive queues too (AB#11853): a RESOURCE_LOCKED answer means the queue is there, a missing queue is declared
     ///     again. The broker logs the locked answers as errors, but a lost listener is never left unnoticed.
     /// </summary>
-    private async Task RestartLostQueuesAsync(CancellationToken cancellationToken)
+    /// <param name="connectionLost">
+    ///     The listening connection is down in this round. An exclusive queue can be declared only on it, so its restart waits
+    ///     for the first round in which the connection is back; the rounds count all the same.
+    /// </param>
+    /// <param name="cancellationToken">Ends with the supervisor.</param>
+    private async Task RestartLostQueuesAsync(bool connectionLost, CancellationToken cancellationToken)
     {
         ListenerRegistration[] volatileQueues;
         lock (_lock)
@@ -1831,7 +1877,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     continue;
                 }
 
-                if (++registration.NotConsumingRounds < LostListenerRounds)
+                if (++registration.NotConsumingRounds < LostListenerRounds || connectionLost)
                 {
                     continue;
                 }

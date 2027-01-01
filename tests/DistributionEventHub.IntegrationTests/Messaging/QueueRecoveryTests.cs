@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using FluentAssertions;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
+using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -26,8 +27,8 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
     public record Item(string Id);
 
     /// <summary>
-    ///     Measured without a held handler: about 11 s (the client waits 5 s before each attempt, and the first one fails
-    ///     while an exclusive queue is gone). A wait for the drain timeout of 30 s is too long for this limit.
+    ///     The client waits 5 s before it connects again, and the supervisor declares a lost exclusive queue again within
+    ///     15 s. A wait for the drain timeout of 30 s is too long for this limit.
     /// </summary>
     private static readonly TimeSpan RecoveryLimit = TimeSpan.FromSeconds(30);
 
@@ -156,10 +157,132 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
             release.TrySetResult();
             await Task.Delay(TimeSpan.FromSeconds(10), Token);
             (await ConsumersAsync()).Should().Be(expected, "the end of the long run changes nothing");
+            handled.Order(StringComparer.Ordinal).Should().Equal("after-1 later", "before later", "held later", "held long");
+            provider.GetRequiredService<WolverineMessagingHost>().ConnectionReplacements.Should().Be(1);
+            gate.HostReplacementWarnings.Should().Be(1);
         }
         finally
         {
             gate.Open();
+            release.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    ///     The rebuild of the listeners takes far longer than <see cref="LostConnectionWatch.Limit" /> on a connection that is
+    ///     fine: no queue has a consumer meanwhile, and the supervisor still leaves the host alone.
+    /// </summary>
+    [Fact]
+    public async Task RebuildAfterALossIsOnlySlow_TheHostIsNotReplaced()
+    {
+        const string expected = "after-1=1, before=1";
+        using var gate = new RebuildGate();
+        await using var provider = BuildProvider(gate);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var host = provider.GetRequiredService<WolverineMessagingHost>();
+        await control.StartAsync(Token);
+        try
+        {
+            foreach (var queue in (string[])["before", "after-1"])
+            {
+                await control.RegisterRoutedEventConsumer<Item>(queue, (_, _) => Task.CompletedTask, Options(true))
+                    .WaitUntilReadyAsync(Token);
+            }
+
+            gate.Close("before");
+            await LoseConnectionsAsync();
+            await gate.Reached.WaitAsync(RecoveryLimit, Token);
+            var rounds = host.SupervisorRounds;
+            await Task.Delay(LostConnectionWatch.Limit + TimeSpan.FromSeconds(15), Token);
+            host.SupervisorRounds.Should().BeGreaterThan(rounds + LostConnectionWatch.Rounds, "the supervisor looked at it");
+            (await ConsumersAsync()).Should().Be("after-1=0, before=0", "the rebuild is still held up");
+            gate.Open();
+
+            (await WaitForConsumersAsync(expected, RecoveryLimit)).Should().Be(expected);
+            host.ConnectionReplacements.Should().Be(0);
+            gate.HostReplacementWarnings.Should().Be(0);
+        }
+        finally
+        {
+            gate.Open();
+            await control.StopAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    ///     A process with an exclusive per-instance queue (broadcasts) loses its connections while two of its queues are held
+    ///     by long runs. Every queue has exactly one consumer again while both still run, and every message is
+    ///     handled once, except those whose handler was held at the loss.
+    /// </summary>
+    /// <param name="heldAgain">The broker delivers the messages of the two runs again, and these runs are held as well.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConnectionLostDuringTwoLongRunsBesideAnExclusiveQueue_EveryQueueHasItsConsumerBackBeforeTheyEnd(
+        bool heldAgain)
+    {
+        const string expected = "after-1=1, before=1, exclusive=1, held-2=1, held=1";
+        using var log = new RecoveryLog();
+        var ledger = new RecoveryLedger();
+        await using var provider = BuildProvider(log, ledger);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = new ConcurrentDictionary<string, byte>();
+        string[] queues = ["before", "held", "held-2", "after-1"];
+        try
+        {
+            foreach (var queue in queues)
+            {
+                await control.RegisterRoutedEventConsumer<Item>(queue, async (item, _) =>
+                {
+                    if (item.Id == "long" && (running.TryAdd(queue, 0) || heldAgain))
+                    {
+                        await release.Task;
+                    }
+
+                    ledger.Add(queue, item.Id);
+                }, Options(true)).WaitUntilReadyAsync(Token);
+            }
+
+            (await WaitForConsumersAsync(expected, RecoveryLimit)).Should().Be(expected);
+            foreach (var queue in (string[])["held", "held-2"])
+            {
+                await await hub.SendAsync(new Uri("queue:" + queue), new Item("long"), Token);
+            }
+
+            await TestHelpers.WaitForCondition(() => running.Count == 2, TimeSpan.FromSeconds(20));
+
+            await LoseConnectionsAsync();
+            (await WaitForConsumersAsync(expected, RecoveryLimit)).Should().Be(expected, "both runs are still held");
+
+            foreach (var queue in queues)
+            {
+                await await hub.SendAsync(new Uri("queue:" + queue), new Item("later"), Token);
+            }
+
+            await hub.PublishAsync(new RecoveryBroadcast { Id = "later" }, Token);
+            string[] free = heldAgain ? ["before", "after-1", "broadcast"] : [..queues, "broadcast"];
+            await TestHelpers.WaitForCondition(() => free.All(q => ledger.Count(q, "later") > 0), TimeSpan.FromSeconds(20));
+            (await ConsumersAsync()).Should().Be(expected, "the long runs are still held");
+
+            release.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(10), Token);
+            (await ConsumersAsync()).Should().Be(expected, "the end of the long runs changes nothing");
+            foreach (var queue in queues.Append("broadcast"))
+            {
+                ledger.Count(queue, "later").Should().Be(1, "{0} handles it once", queue);
+            }
+
+            ledger.Count("held", "long").Should().Be(2, "its handler was held at the loss");
+            ledger.Count("held-2", "long").Should().Be(2, "its handler was held at the loss");
+            provider.GetRequiredService<WolverineMessagingHost>().ConnectionReplacements.Should().Be(0,
+                "the client recovered the connection itself");
+        }
+        finally
+        {
             release.TrySetResult();
             await control.StopAsync(CancellationToken.None);
         }
@@ -884,6 +1007,11 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         /// <summary>The entries about the listener of the queue "again", from every level; noted before they are held up.</summary>
         public ConcurrentQueue<(long At, string Text)> Entries { get; } = new();
 
+        private int _hostReplacementWarnings;
+
+        /// <summary>How often the supervisor reported that it replaces the event host.</summary>
+        public int HostReplacementWarnings => Volatile.Read(ref _hostReplacementWarnings);
+
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
@@ -891,6 +1019,11 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
             if (text.Contains("recovery-again", StringComparison.Ordinal) && text.Contains("istener", StringComparison.Ordinal))
             {
                 Entries.Enqueue((Stopwatch.GetTimestamp(), text));
+            }
+
+            if (logLevel == LogLevel.Warning && text.StartsWith("Replacing the event host", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _hostReplacementWarnings);
             }
 
             if (!text.StartsWith("Opened a new channel for Wolverine endpoint", StringComparison.Ordinal))
@@ -928,9 +1061,16 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         ? new RoutedEventConsumerOptions { PrefetchCount = 1, ConcurrentMessageLimit = 1 }
         : RoutedEventConsumerOptions.Default;
 
-    private ServiceProvider BuildProvider(ILoggerProvider? log = null)
+    /// <param name="log">Gets every log entry.</param>
+    /// <param name="broadcasts">With it the process has an exclusive per-instance queue, whose broadcasts are noted there.</param>
+    private ServiceProvider BuildProvider(ILoggerProvider? log = null, RecoveryLedger? broadcasts = null)
     {
         var services = new ServiceCollection();
+        if (broadcasts != null)
+        {
+            services.AddSingleton(broadcasts);
+        }
+
         services.AddLogging(b =>
         {
             if (log != null)
@@ -950,6 +1090,10 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         {
             config.UniqueServiceAddress = "QueueRecoveryTestService";
             config.AutomaticallyStartBusDuringStartup = false;
+            if (broadcasts != null)
+            {
+                config.AddBroadcastEventConsumer<RecoveryBroadcastConsumer, RecoveryBroadcast>();
+            }
         });
         return services.BuildServiceProvider();
     }
@@ -1003,13 +1147,15 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         return consumers;
     }
 
-    /// <summary>The consumers of the queues of this test as the broker counts them.</summary>
+    /// <summary>The consumers of the queues of this test as the broker counts them, the per-instance queue as "exclusive".</summary>
     private async Task<string> ConsumersAsync()
     {
         var listed = await _broker.ExecAsync(["rabbitmqctl", "list_queues", "name", "consumers", "--no-table-headers"], Token);
         return string.Join(", ", listed.Stdout.Split('\n').Select(l => l.Split('\t', StringSplitOptions.TrimEntries))
-            .Where(f => f.Length == 2 && f[0] is ("recovery-before" or "recovery-held" or "recovery-after-1" or "recovery-after-2" or
-                "recovery-again"))
+            .Where(f => f.Length == 2)
+            .Select(f => f[0].StartsWith("recovery-octo::service::", StringComparison.Ordinal) ? ["recovery-exclusive", f[1]] : f)
+            .Where(f => f[0] is "recovery-before" or "recovery-held" or "recovery-held-2" or "recovery-after-1" or
+                "recovery-after-2" or "recovery-again" or "recovery-exclusive")
             .Select(f => $"{f[0]["recovery-".Length..]}={f[1]}").Order(StringComparer.Ordinal));
     }
 }
