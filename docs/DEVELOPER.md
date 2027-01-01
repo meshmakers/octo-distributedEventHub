@@ -276,7 +276,7 @@ gives up on a broker that does not answer after 20 s; the 30 s above hold for al
 lost or the broker does not answer in that moment, a message can still be delivered twice, as with every lost connection.
 
 **Only the hub's own stop waits for the cancel-ok** (`RabbitMqQueue.DrainWaitForPrefetch`: on only while
-`CancelConsumerAsync` calls `RabbitMqListener.StopAsync`, which reads it before its first await). After a lost connection
+`CancelAndWaitAsync` calls `RabbitMqListener.StopAsync`, which reads it before its first await). After a lost connection
 Wolverine stops and rebuilds its listeners one after the other. On a recovered channel the cancel-ok reaches no consumer, so a
 wait for it ends only with `DrainTimeout`, which is infinite while the host runs: every queue behind would stay without a
 consumer. With the wait off, all queues have their consumer back within seconds, also while a handler still runs on the lost
@@ -292,8 +292,14 @@ there.
 **That wait ends after 1 s** (`RebuildLimit`), or at once when the connection is lost. When the limit is reached, the stop
 sends no cancel that waits for its answer: the new channel can be open without a consumer, and the answer would never
 come. It goes on to the drain, which still waits for a running handler, and then disposes the listener. A rebuild that is
-already under way can still end after that; the consumer it brings up is cancelled (`WolverineListenerTracker.Ended`). The
-limit does not have to be longer than a rebuild. A longer wait would not help: a listener whose rebuild fails again and
+already under way can still end after that; the consumer it brings up is cancelled (`WolverineListenerTracker.Ended`). That
+watch starts when the limit is reached, not after the drain: a handler of the queue can run since the loss for hours, and
+until it ends the old consumer would hand every message back as a copy. It looks every 200 ms, so some messages can be
+published again before the cancel; each is still handled once. The watch waits for the answer to its cancel too, until the
+listener opens another channel, loses the one it has, or for 20 s at most: what the broker had pushed before a cancel without
+an answer would stay unacknowledged until the handler ends and its channel closes.
+
+The limit does not have to be longer than a rebuild. A longer wait would not help: a listener whose rebuild fails again and
 again, and one that was asked to stop before the client told it about the loss, do not consume again on this connection,
 and both look the same from outside as a slow rebuild.
 

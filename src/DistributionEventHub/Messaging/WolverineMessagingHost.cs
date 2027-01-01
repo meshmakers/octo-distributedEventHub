@@ -1113,7 +1113,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         queue.ConsumerDispatchConcurrency = limit;
         // Off while the listener runs. After a lost connection Wolverine stops and rebuilds its listeners one after the other,
         // and on a recovered channel no cancel-ok reaches the consumer: with DrainTimeout infinite the wait for it would
-        // never end, and every queue behind would stay without a consumer. Only our own stop waits (CancelConsumerAsync).
+        // never end, and every queue behind would stay without a consumer. Only our own stop waits (CancelAndWaitAsync).
         queue.DrainWaitForPrefetch = false;
 
         foreach (var messageHandler in spec.AllHandlers)
@@ -1275,8 +1275,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///     How long a stop waits for a listener that is not connected while its connection is open. Either Wolverine is just
     ///     rebuilding it, or nothing happens any more (its rebuild fails again and again, or it was asked to stop before
     ///     the client told it about the loss); the two look the same from here. The limit does not have to be longer than a
-    ///     rebuild: when it runs out, the listener is drained and disposed without a cancel that waits for its answer, and
-    ///     <see cref="WolverineListenerTracker.Ended" /> cancels a consumer the rebuild still brings up.
+    ///     rebuild: when it runs out, the listener is drained and disposed without a cancel that waits for its answer, and from
+    ///     then on, also while the drain waits for a running handler, <see cref="WolverineListenerTracker.Ended" /> cancels a
+    ///     consumer the rebuild still brings up.
     /// </summary>
     private static readonly TimeSpan RebuildLimit = TimeSpan.FromSeconds(1);
 
@@ -1344,9 +1345,11 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                 case RebuildWait.LimitReached:
                     // No cancel that waits for its answer: the new channel can be open already, without a consumer that the
                     // answer could reach, and no further channel would end the wait. The drain that follows still
-                    // waits for a running handler before the channel is closed.
+                    // waits for a running handler before the channel is closed. The watch starts before it: a consumer that
+                    // comes back during that wait would hand every message back as a copy, again and again.
                     _logger.LogDebug("The listener of {Queue} did not consume again within {Limit}; ending it as it is",
                         endpoint.Uri, RebuildLimit);
+                    listeners?.Ended(listener, () => CancelAndWaitAsync(listener, endpoint));
                     return true;
             }
         }
@@ -1365,7 +1368,25 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             return true;
         }
 
-        return await WaitForRebuildAsync(listener, connectionHealth).ConfigureAwait(false) != RebuildWait.ConsumesAgain;
+        var wait = await WaitForRebuildAsync(listener, connectionHealth).ConfigureAwait(false);
+        if (wait == RebuildWait.LimitReached)
+        {
+            listeners?.Ended(listener, () => CancelAndWaitAsync(listener, endpoint));
+        }
+
+        return wait != RebuildWait.ConsumesAgain;
+    }
+
+    private async Task CancelConsumerAsync(IListener listener, Endpoint endpoint)
+    {
+        try
+        {
+            await CancelAndWaitAsync(listener, endpoint).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", endpoint.Uri);
+        }
     }
 
     /// <summary>
@@ -1374,31 +1395,24 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///     the wait: Wolverine stops a listener itself when it rebuilds it after a lost connection, and with the switch on
     ///     it would wait without a limit for an answer that does not come, and all listeners behind with it.
     /// </summary>
-    private async Task CancelConsumerAsync(IListener listener, Endpoint endpoint)
+    private async Task CancelAndWaitAsync(IListener listener, Endpoint endpoint)
     {
-        try
+        ValueTask stop;
+        // Two stops of a queue can overlap (one that still waits for its handler, and that of the next registration).
+        lock (_drainWaitLock)
         {
-            ValueTask stop;
-            // Two stops of a queue can overlap (one that still waits for its handler, and that of the next registration).
-            lock (_drainWaitLock)
+            SetDrainWait(endpoint, true);
+            try
             {
-                SetDrainWait(endpoint, true);
-                try
-                {
-                    stop = listener.StopAsync();
-                }
-                finally
-                {
-                    SetDrainWait(endpoint, false);
-                }
+                stop = listener.StopAsync();
             }
+            finally
+            {
+                SetDrainWait(endpoint, false);
+            }
+        }
 
-            await stop.ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not OutOfMemoryException)
-        {
-            _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", endpoint.Uri);
-        }
+        await stop.ConfigureAwait(false);
     }
 
     private static void SetDrainWait(Endpoint endpoint, bool wait)

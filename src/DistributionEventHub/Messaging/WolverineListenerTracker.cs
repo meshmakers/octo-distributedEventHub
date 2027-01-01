@@ -52,15 +52,20 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
 
         public long WatchedUntil { get; set; }
 
+        public Func<Task>? Cancel { get; set; }
+
         public TaskCompletionSource? NextChannel { get; set; }
     }
 
     /// <summary>
-    ///     How long a disposed listener is watched for a consumer it still brings up (see <see cref="Ended" />), from its
-    ///     disposal and again from every channel it opens. After it opened one it sends three requests until it consumes
+    ///     How long an ended listener is watched for a consumer it still brings up (see <see cref="Ended" />), from its
+    ///     end and again from every channel it opens. After it opened one it sends three requests until it consumes
     ///     (passive declare, QoS, consume), and the RabbitMQ client gives up each of them after 20 s.
     /// </summary>
     internal TimeSpan WatchTime { get; init; } = TimeSpan.FromSeconds(65);
+
+    /// <summary>How long a watch waits for the answer to its cancel: as long as the RabbitMQ client waits for a broker.</summary>
+    internal TimeSpan CancelLimit { get; init; } = TimeSpan.FromSeconds(20);
 
     /// <summary>Off: no listener is found, as after an upgrade of Wolverine that logs differently (for the tests).</summary>
     internal bool Enabled { get; init; } = true;
@@ -90,16 +95,24 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
     }
 
     /// <summary>
-    ///     This listener was disposed. Wolverine does not stop a rebuild that is just opening a channel at that moment: the
-    ///     disposed listener would consume with it. It is watched for <see cref="WatchTime" />, and that long again
-    ///     whenever it opens a channel, and its consumer is cancelled.
+    ///     This listener was disposed, or its stop goes on without waiting for its rebuild. Wolverine does not stop a rebuild
+    ///     that is just opening a channel at that moment: the ended listener would consume with it. It is watched for
+    ///     <see cref="WatchTime" />, and that long again whenever it opens a channel, and its consumer is cancelled. Its
+    ///     channel stays open for a handler that still runs. May be called more than once.
     /// </summary>
-    public void Ended(IListener listener)
+    /// <param name="listener">The listener that ended.</param>
+    /// <param name="cancel">
+    ///     Cancels its consumer and ends with the broker's answer. Needed while a handler keeps the channel open: what the
+    ///     broker had pushed before a cancel without an answer stays unacknowledged until the channel closes. With the
+    ///     answer, the listener gets those messages and hands them back. Without it: <see cref="IListener.StopAsync" />.
+    /// </param>
+    public void Ended(IListener listener, Func<Task>? cancel = null)
     {
         lock (_lock)
         {
             var mark = _marks.GetOrCreateValue(listener);
             mark.Ended = true;
+            mark.Cancel = cancel ?? mark.Cancel;
             _unclaimed.RemoveAll(l => ReferenceEquals(l, listener));
             Watch(listener, mark);
         }
@@ -176,21 +189,52 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
 
             try
             {
+                // Before the look at the state: a channel opened in between ends the wait for the answer at once.
+                var nextChannel = NextChannel(listener);
                 if (state.ConnectionState == TransportConnectionState.Connected)
                 {
-                    await listener.StopAsync().ConfigureAwait(false);
-                    stopped = true;
-                    continue;
+                    stopped = await TryCancelAsync(mark.Cancel ?? (() => listener.StopAsync().AsTask()), nextChannel, state)
+                        .ConfigureAwait(false);
+                    if (stopped)
+                    {
+                        continue;
+                    }
                 }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 inner.CreateLogger<WolverineListenerTracker>()
-                    .LogDebug(e, "Cancelling the consumer of the disposed listener of {Queue} failed", listener.Address);
+                    .LogDebug(e, "Cancelling the consumer of the ended listener of {Queue} failed", listener.Address);
             }
 
             await Task.Delay(WatchPause).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    ///     False: the channel was lost or replaced during the cancel, so its answer does not come, and the listener can consume
+    ///     again. A broker that does not answer within <see cref="CancelLimit" /> got the cancel all the same.
+    /// </summary>
+    private async Task<bool> TryCancelAsync(Func<Task> cancel, Task nextChannel, IReportConnectionState state)
+    {
+        var end = Environment.TickCount64 + (long)CancelLimit.TotalMilliseconds;
+        var answer = cancel();
+        while (!answer.IsCompleted && Environment.TickCount64 < end)
+        {
+            if (nextChannel.IsCompleted || state.ConnectionState != TransportConnectionState.Connected)
+            {
+                return false;
+            }
+
+            await Task.WhenAny(answer, nextChannel, Task.Delay(WatchPause)).ConfigureAwait(false);
+        }
+
+        if (answer.IsCompleted)
+        {
+            await answer.ConfigureAwait(false);
+        }
+
+        return !nextChannel.IsCompleted;
     }
 
     public ILogger CreateLogger(string categoryName)

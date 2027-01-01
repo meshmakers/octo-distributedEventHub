@@ -143,7 +143,7 @@ until a release assigns the version.
   beside it, the stop of the hub took 30 s longer, or the queues behind the stopped one stayed without a consumer. The hub
   now stops a listener again when it was rebuilt during the stop, and its wait for the broker's confirmation no longer
   reaches the rebuild of other listeners. A rebuild that takes longer than 1 s is not waited for: the listener is disposed,
-  and a consumer the rebuild still brings up is cancelled (`QueueRecoveryTests`).
+  and a consumer the rebuild still brings up is cancelled, also while a handler of the queue still runs (`QueueRecoveryTests`).
 
 ### Known limitations
 

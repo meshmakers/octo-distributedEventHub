@@ -1,11 +1,15 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 using Testcontainers.RabbitMq;
 using Xunit;
 
@@ -544,6 +548,171 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
             control.RegisterRoutedEventConsumer<Item>(queue, (item, _) => handler(item), RoutedEventConsumerOptions.Default);
     }
 
+    /// <summary>
+    ///     The run of a queue goes on since the loss, and the queue is registered again while Wolverine rebuilds its listener
+    ///     for longer than the stop waits for it. The rebuild ends while the run still goes on: the old listener does not
+    ///     consume beside the new one until the run ends, and does not hand the messages of the queue round in circles.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task QueueRegisteredAgainDuringItsRunAndASlowRebuild_TheOldListenerDoesNotComeBack(bool serial)
+    {
+        using var gate = new RebuildGate();
+        await using var provider = BuildProvider(gate);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handled = new ConcurrentQueue<(string By, string Id, TimeSpan At)>();
+        var clock = new Stopwatch();
+        using var done = new CancellationTokenSource();
+        try
+        {
+            var old = Register("old");
+            await old.WaitUntilReadyAsync(Token);
+            await await hub.SendAsync(new Uri("queue:again"), new Item("long"), Token);
+            await running.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            gate.Close("again");
+            await LoseConnectionsAsync();
+            await gate.Reached.WaitAsync(RecoveryLimit, Token);
+
+            await using var trace = await TraceAsync(clock);
+            clock.Start();
+            var began = Stopwatch.GetTimestamp();
+            var sent = new ConcurrentQueue<(string Id, TimeSpan At)>();
+            var sending = Task.Run(async () =>
+            {
+                for (var i = 1; !done.IsCancellationRequested; i++)
+                {
+                    await await hub.SendAsync(new Uri("queue:again"), new Item($"m{i}"), Token);
+                    sent.Enqueue(($"m{i}", clock.Elapsed));
+                    await Task.Delay(100, Token);
+                }
+            }, Token);
+            var stop = old.DisposeAsync().AsTask();
+            var current = Register("new");
+            await Task.Delay(1500, Token);
+            var opened = clock.Elapsed;
+            stop.IsCompleted.Should().BeFalse("the run still goes on");
+            gate.Open();
+
+            // The stop waits for the run for 30 s, and the new registration for the stop.
+            var ready = current.WaitUntilReadyAsync(Token);
+            var looks = new List<(TimeSpan At, bool Ready, string Consumers)>();
+            var readyAt = TimeSpan.MaxValue;
+            var end = TimeSpan.MaxValue;
+            while (clock.Elapsed < end && clock.Elapsed < TimeSpan.FromSeconds(90))
+            {
+                var wasReady = ready.IsCompleted;
+                if (wasReady && end == TimeSpan.MaxValue)
+                {
+                    readyAt = clock.Elapsed;
+                    end = readyAt + TimeSpan.FromSeconds(10);
+                }
+
+                looks.Add((clock.Elapsed, wasReady, await ConsumersAsync()));
+                await Task.Delay(500, Token);
+            }
+
+            await done.CancelAsync();
+            await sending;
+            var released = clock.Elapsed;
+            release.TrySetResult();
+            await stop.WaitAsync(RecoveryLimit, Token);
+            for (var i = 0; i < 200 && !sent.All(m => handled.Any(h => h.Id == m.Id)); i++)
+            {
+                await Task.Delay(100, Token);
+            }
+
+            // Time for a second copy.
+            await Task.Delay(2000, Token);
+
+            // The cancel of the consumer that came back may take a moment.
+            var settled = opened + TimeSpan.FromSeconds(3);
+            var byMessage = handled.Where(h => h.Id != "long").GroupBy(h => h.Id).ToDictionary(g => g.Key, g => g.Count());
+            var waits = sent.Select(m => handled.Where(h => h.Id == m.Id).Select(h => h.At).DefaultIfEmpty(TimeSpan.MaxValue).Min() -
+                                         (m.At > readyAt ? m.At : readyAt)).ToList();
+            var longestWait = waits.Max();
+            var publishes = trace.Seen.Count(s => s.Published);
+            var deliveries = trace.Seen.Count(s => !s.Published);
+            var lateCopies = trace.Seen.Where(s => s.Published && s.At > settled).GroupBy(s => s.Id).Sum(g => g.Count()) -
+                             trace.Seen.Where(s => s.Published).GroupBy(s => s.Id).Count(g => g.Min(s => s.At) > settled);
+            var entries = gate.Entries.Where(e => e.At >= began).Select(e => (At: Stopwatch.GetElapsedTime(began, e.At), e.Text)).ToList();
+            var limitAt = entries.FirstOrDefault(e => e.Text.Contains("did not consume again within", StringComparison.Ordinal)).At;
+            var report = $"serial={serial}: gate opened {opened.TotalSeconds:F1} s and run ended {released.TotalSeconds:F1} s after the stop began; " +
+                         $"sent {sent.Count}, published {publishes}, delivered {deliveries}, copies after {settled.TotalSeconds:F1} s: {lateCopies}, " +
+                         $"handled at most {longestWait.TotalSeconds:F1} s after the new one was ready ({readyAt.TotalSeconds:F1} s) or they were sent, {waits.Count(w => w > TimeSpan.FromSeconds(5))} later than 5 s, " +
+                         $"handled by old {handled.Count(h => h.By == "old" && h.Id != "long")}, by new {handled.Count(h => h.By == "new" && h.Id != "long")}, " +
+                         $"missing {sent.Count(m => !byMessage.ContainsKey(m.Id))}, twice {byMessage.Count(h => h.Value > 1)}, " +
+                         $"run [{string.Join(",", handled.Where(h => h.Id == "long").Select(h => h.By))}]; " +
+                         $"consumers {string.Join(" | ", looks.Select(l => $"{l.At.TotalSeconds:F1}s{(l.Ready ? " ready" : "")} {l.Consumers}"))}; " +
+                         $"log {string.Join(" | ", entries.Take(20).Select(e => $"{e.At.TotalSeconds:F2}s {(e.Text.Length > 100 ? e.Text[..100] : e.Text)}"))}";
+            TestContext.Current.TestOutputHelper?.WriteLine("MEASURED " + report);
+
+            limitAt.Should().BePositive("the stop has to run into its limit: {0}", report).And.BeLessThan(opened, "the rebuild ends after it: {0}", report);
+            ready.IsCompletedSuccessfully.Should().BeTrue(report);
+            // Without the last look before: the new one can consume already, shortly before it is ready.
+            looks.Where(l => l.At > settled && l.At < readyAt - TimeSpan.FromSeconds(3)).Should().OnlyContain(l => l.Consumers == "again=0", "the old one was stopped: {0}", report);
+            looks.Where(l => l.Ready).Should().NotBeEmpty().And.OnlyContain(l => l.Consumers == "again=1", "only the new one consumes: {0}", report);
+            lateCopies.Should().Be(0, "nobody hands messages back: {0}", report);
+            handled.Where(h => h.Id != "long").Should().OnlyContain(h => h.By == "new", report);
+            byMessage.Keys.Should().BeEquivalentTo(sent.Select(m => m.Id), report);
+            longestWait.Should().BeLessThan(TimeSpan.FromSeconds(5), "the new one does not wait for the run: {0}", report);
+            byMessage.Values.Should().OnlyContain(count => count == 1, report);
+        }
+        finally
+        {
+            await done.CancelAsync();
+            gate.Open();
+            release.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+
+        EndpointHandle Register(string by) => control.RegisterRoutedEventConsumer<Item>("again", (item, _) =>
+        {
+            handled.Enqueue((by, item.Id, clock.Elapsed));
+            // Only the first run is held: the broker delivers its message again after the loss.
+            return running.TrySetResult() ? release.Task : Task.CompletedTask;
+        }, Options(serial));
+    }
+
+    /// <summary>The publishes and deliveries of the messages "m1", "m2", ... as the broker's firehose shows them.</summary>
+    private sealed class Trace(IConnection connection) : IAsyncDisposable
+    {
+        public ConcurrentQueue<(TimeSpan At, bool Published, string Id)> Seen { get; } = new();
+
+        public ValueTask DisposeAsync() => connection.DisposeAsync();
+    }
+
+    /// <summary>Start it after the loss, which would close its connection too.</summary>
+    private async Task<Trace> TraceAsync(Stopwatch clock)
+    {
+        (await _broker.ExecAsync(["rabbitmqctl", "trace_on"], Token)).ExitCode.Should().Be(0);
+        var connection = await new ConnectionFactory
+        {
+            HostName = _broker.Hostname, Port = _broker.GetMappedPublicPort(5672), UserName = "guest", Password = "guest"
+        }.CreateConnectionAsync(Token);
+        var trace = new Trace(connection);
+        var channel = await connection.CreateChannelAsync(cancellationToken: Token);
+        var queue = (await channel.QueueDeclareAsync(cancellationToken: Token)).QueueName;
+        await channel.QueueBindAsync(queue, "amq.rabbitmq.trace", "#", cancellationToken: Token);
+        var consumer = new AsyncEventingBasicConsumer(channel);
+        consumer.ReceivedAsync += (_, e) =>
+        {
+            var id = Regex.Match(Encoding.UTF8.GetString(e.Body.Span), "\"id\"\\s*:\\s*\"(m\\d+)\"", RegexOptions.IgnoreCase);
+            if (id.Success)
+            {
+                trace.Seen.Enqueue((clock.Elapsed, e.RoutingKey.StartsWith("publish", StringComparison.Ordinal), id.Groups[1].Value));
+            }
+
+            return Task.CompletedTask;
+        };
+        await channel.BasicConsumeAsync(queue, true, consumer, Token);
+        return trace;
+    }
+
     /// <summary>Counts the log entries of the hub that contain a text, at every level.</summary>
     private sealed class EntryLog(string text) : ILoggerProvider, ILogger
     {
@@ -646,10 +815,18 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
 
         public void Open() => _open.Set();
 
+        /// <summary>The entries about the listener of the queue "again", from every level; noted before they are held up.</summary>
+        public ConcurrentQueue<(long At, string Text)> Entries { get; } = new();
+
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
             var text = formatter(state, exception);
+            if (text.Contains("recovery-again", StringComparison.Ordinal) && text.Contains("istener", StringComparison.Ordinal))
+            {
+                Entries.Enqueue((Stopwatch.GetTimestamp(), text));
+            }
+
             if (!text.StartsWith("Opened a new channel for Wolverine endpoint", StringComparison.Ordinal))
             {
                 return;
@@ -675,7 +852,7 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
-        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
+        public bool IsEnabled(LogLevel logLevel) => true;
 
         /// <summary>Opens it, and keeps the event usable: a listener may still log while the hub ends.</summary>
         public void Dispose() => _open.Set();
