@@ -1273,8 +1273,10 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
 
     /// <summary>
     ///     How long a stop waits for a listener that is not connected while its connection is open. Either Wolverine is just
-    ///     rebuilding it (a few round trips to the broker), or nothing happens any more. When a rebuild takes longer, the
-    ///     listener is disposed during it, and <see cref="WolverineListenerTracker.Ended" /> cancels what it still brings up.
+    ///     rebuilding it, or nothing happens any more (its rebuild fails again and again, or it was asked to stop before
+    ///     the client told it about the loss); the two look the same from here. The limit does not have to be longer than a
+    ///     rebuild: when it runs out, the listener is drained and disposed without a cancel that waits for its answer, and
+    ///     <see cref="WolverineListenerTracker.Ended" /> cancels a consumer the rebuild still brings up.
     /// </summary>
     private static readonly TimeSpan RebuildLimit = TimeSpan.FromSeconds(1);
 
@@ -1320,14 +1322,33 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         }
     }
 
+    /// <summary>The end of the wait for a listener that does not consume (<see cref="WaitForRebuildAsync" />).</summary>
+    private enum RebuildWait
+    {
+        ConsumesAgain,
+        ConnectionLost,
+        LimitReached
+    }
+
     /// <summary>False: the listener was rebuilt meanwhile and consumes again.</summary>
     private async Task<bool> TryEndConsumerAsync(IListener listener, Endpoint endpoint, WolverineListenerTracker? listeners,
         WolverineTransportHealthCheck? connectionHealth)
     {
         var rebuilt = listeners?.NextChannel(listener) ?? Task.Delay(Timeout.Infinite);
-        if (!IsConsuming(listener) && await ConsumesAgainAsync(listener, connectionHealth).ConfigureAwait(false))
+        if (!IsConsuming(listener))
         {
-            return false;
+            switch (await WaitForRebuildAsync(listener, connectionHealth).ConfigureAwait(false))
+            {
+                case RebuildWait.ConsumesAgain:
+                    return false;
+                case RebuildWait.LimitReached:
+                    // No cancel that waits for its answer: the new channel can be open already, without a consumer that the
+                    // answer could reach, and no further channel would end the wait. The drain that follows still
+                    // waits for a running handler before the channel is closed.
+                    _logger.LogDebug("The listener of {Queue} did not consume again within {Limit}; ending it as it is",
+                        endpoint.Uri, RebuildLimit);
+                    return true;
+            }
         }
 
         // Only a new channel ends the wait early, never a look at the connection state of the listener, which can be wrong
@@ -1344,7 +1365,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             return true;
         }
 
-        return !await ConsumesAgainAsync(listener, connectionHealth).ConfigureAwait(false);
+        return await WaitForRebuildAsync(listener, connectionHealth).ConfigureAwait(false) != RebuildWait.ConsumesAgain;
     }
 
     /// <summary>
@@ -1396,21 +1417,26 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     ///     Waits for a rebuild that is under way (<see cref="RebuildLimit" />). On a lost connection there is none, and the
     ///     stop must not take longer: a host whose login was refused has to end before its client tries the login again.
     /// </summary>
-    private static async Task<bool> ConsumesAgainAsync(IListener listener, WolverineTransportHealthCheck? connectionHealth)
+    private static async Task<RebuildWait> WaitForRebuildAsync(IListener listener,
+        WolverineTransportHealthCheck? connectionHealth)
     {
         var end = Environment.TickCount64 + (long)RebuildLimit.TotalMilliseconds;
         while (!IsConsuming(listener))
         {
-            if (Environment.TickCount64 >= end ||
-                connectionHealth != null && await IsListeningConnectionLostAsync(connectionHealth).ConfigureAwait(false))
+            if (connectionHealth != null && await IsListeningConnectionLostAsync(connectionHealth).ConfigureAwait(false))
             {
-                return false;
+                return RebuildWait.ConnectionLost;
+            }
+
+            if (Environment.TickCount64 >= end)
+            {
+                return RebuildWait.LimitReached;
             }
 
             await Task.Delay(TimeSpan.FromMilliseconds(20)).ConfigureAwait(false);
         }
 
-        return true;
+        return RebuildWait.ConsumesAgain;
     }
 
     /// <summary>

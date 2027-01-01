@@ -16,9 +16,11 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 ///     <para>
 ///         Read in WolverineFx.RabbitMQ 7.4.2 (<c>RabbitMqChannelAgent</c>, <c>RabbitMqTransport.buildListener</c>): the
 ///         start of a listener logs either "Opened a new channel for Wolverine endpoint {Endpoint}" or "Error trying to start
-///         a new Rabbit MQ channel for {Endpoint}", with the listener itself as the value of <c>Endpoint</c>. The texts and the
-///         name do not matter here, only that the listener is a value of an entry of a <c>Wolverine.RabbitMQ</c> category.
-///         <see cref="NextChannel" /> also needs the level: only the entry of an opened channel is an information.
+///         a new Rabbit MQ channel for {Endpoint}", with the listener itself as the value of <c>Endpoint</c>. To find a
+///         listener, the texts and the name do not matter, only that the listener is a value of an entry of a
+///         <c>Wolverine.RabbitMQ</c> category. <see cref="NextChannel" /> needs the text of the first one
+///         (<see cref="OpenedChannel" />): Wolverine writes other information entries with the listener as well, such as
+///         "Rebuilt Rabbit MQ {Role} agent {Agent} after a failed connection recovery".
 ///     </para>
 ///     <para>
 ///         On an upgrade of Wolverine: check that this still holds, or whether a failed start disposes its listener now
@@ -29,6 +31,12 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFactory
 {
     private const string TrackedCategories = "Wolverine.RabbitMQ";
+
+    /// <summary>How the message template of the entry begins that Wolverine writes for every channel it opened.</summary>
+    private const string OpenedChannel = "Opened a new channel";
+
+    /// <summary>The key under which the values of a log entry hold its message template.</summary>
+    private const string MessageTemplate = "{OriginalFormat}";
 
     private static readonly TimeSpan WatchPause = TimeSpan.FromMilliseconds(200);
 
@@ -210,12 +218,18 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
         {
             if (state is IEnumerable<KeyValuePair<string, object?>> values)
             {
-                foreach (var value in values)
+                IListener? listener = null;
+                var openedChannel = false;
+                foreach (var (key, value) in values)
                 {
-                    if (value.Value is IListener listener)
-                    {
-                        tracker.Observe(listener, logLevel == LogLevel.Information);
-                    }
+                    listener = value as IListener ?? listener;
+                    openedChannel |= key == MessageTemplate && value is string template &&
+                                     template.StartsWith(OpenedChannel, StringComparison.Ordinal);
+                }
+
+                if (listener != null)
+                {
+                    tracker.Observe(listener, openedChannel);
                 }
             }
 

@@ -272,8 +272,12 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
     ///     their new channel is open and nothing consumes on it yet (the rebuild is held up there): only the new
     ///     registration consumes, and every message is handled once.
     /// </summary>
-    [Fact]
-    public async Task QueuesRedeployedWhileWolverineRebuildsThem_OnlyTheNewRegistrationsConsume()
+    /// <param name="heldFor">How long the rebuild is held up, in ms. No fixed time may decide that it does not come.</param>
+    [Theory]
+    [InlineData(300)]
+    [InlineData(1050)]
+    [InlineData(3000)]
+    public async Task QueuesRedeployedWhileWolverineRebuildsThem_OnlyTheNewRegistrationsConsume(int heldFor)
     {
         const string expected = "after-1=1, after-2=1, again=1, held=1";
         var clock = Stopwatch.StartNew();
@@ -299,7 +303,7 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
 
             var redeploy = Stopwatch.StartNew();
             var ready = old.ToDictionary(o => o.Key, o => RedeployAsync(o.Key, o.Value));
-            await Task.Delay(300, Token);
+            await Task.Delay(heldFor, Token);
             gate.Open();
             await Task.WhenAll(ready.Values).WaitAsync(TimeSpan.FromSeconds(60), Token);
             redeploy.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "the stop does not wait for the closed channel");
@@ -341,20 +345,230 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
     }
 
     /// <summary>The same moment, but the whole hub stops: no handler runs any more, so it does not wait for anything.</summary>
-    [Fact]
-    public async Task HubStoppedWhileWolverineRebuildsItsListeners_StopsWithinSeconds()
+    [Theory]
+    [InlineData(300)]
+    [InlineData(1050)]
+    [InlineData(3000)]
+    public async Task HubStoppedWhileWolverineRebuildsItsListeners_StopsWithinSeconds(int heldFor)
     {
         await RunWhileRebuiltAsync(async (control, _, _, gate) =>
         {
             var clock = Stopwatch.StartNew();
             var stop = control.StopAsync(Token);
-            await Task.Delay(300, Token);
+            await Task.Delay(heldFor, Token);
             gate.Open();
             await stop.WaitAsync(TimeSpan.FromSeconds(60), Token);
             clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "no handler runs");
             (await ConsumersAsync()).Should().NotContain("=1");
         }, (control, queue) => control.RegisterRoutedEventConsumer<Item>(queue, (_, _) => Task.CompletedTask,
             RoutedEventConsumerOptions.Default));
+    }
+
+    /// <summary>
+    ///     A handler held since the loss ends while the hub waits for a later run of another queue it is stopping. The
+    ///     client tells the channel of that queue about the loss only then, and Wolverine does not rebuild a listener that was
+    ///     asked to stop: it stays disconnected on an open connection. The stop ends with the run, it does not
+    ///     wait for the listener to consume again.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandlerHeldSinceTheLossEndsWhileAStopWaitsForALaterRun_TheStopEndsWithThatRun(bool wholeHub)
+    {
+        const string recovered = "after-1=1, again=1, held=1";
+        await using var provider = BuildProvider();
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var heldRuns = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldEnds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterRuns = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterEnds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await Register("held", () => heldRuns.TrySetResult() ? heldEnds.Task : Task.CompletedTask).WaitUntilReadyAsync(Token);
+            // One message at a time: the broker's confirmation of the stop waits behind the run.
+            var again = Register("again", () =>
+            {
+                laterRuns.TrySetResult();
+                return laterEnds.Task;
+            });
+            await again.WaitUntilReadyAsync(Token);
+            await Register("after-1", () => Task.CompletedTask).WaitUntilReadyAsync(Token);
+            await await hub.SendAsync(new Uri("queue:held"), new Item("long"), Token);
+            await heldRuns.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            await LoseConnectionsAsync();
+            (await WaitForConsumersAsync(recovered, RecoveryLimit)).Should().Be(recovered);
+            await Task.Delay(1000, Token);
+            await await hub.SendAsync(new Uri("queue:again"), new Item("later"), Token);
+            await laterRuns.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+
+            var stop = wholeHub ? control.StopAsync(Token) : again.DisposeAsync().AsTask();
+            await Task.Delay(1000, Token);
+            heldEnds.TrySetResult();
+            await Task.Delay(1000, Token);
+            stop.IsCompleted.Should().BeFalse("the later run is not done");
+            var clock = Stopwatch.StartNew();
+            laterEnds.TrySetResult();
+            await stop.WaitAsync(TimeSpan.FromSeconds(60), Token);
+
+            TestContext.Current.TestOutputHelper?.WriteLine($"MEASURED stop ended {clock.Elapsed.TotalSeconds:F2} s after the run");
+            clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "no handler runs any more");
+        }
+        finally
+        {
+            heldEnds.TrySetResult();
+            laterEnds.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+
+        EndpointHandle Register(string queue, Func<Task> handler) =>
+            control.RegisterRoutedEventConsumer<Item>(queue, (_, _) => handler(), Options(true));
+    }
+
+    /// <summary>
+    ///     The queue was deleted, so every rebuild of its listener fails while the connection is open: the stop does not
+    ///     wait for one that succeeds.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ListenerWhoseRebuildFails_StopsWithinSeconds(bool wholeHub)
+    {
+        await using var provider = BuildProvider();
+        var control = provider.GetRequiredService<IEventHubControl>();
+        await control.StartAsync(Token);
+        var again = control.RegisterRoutedEventConsumer<Item>("again", (_, _) => Task.CompletedTask, RoutedEventConsumerOptions.Default);
+        await again.WaitUntilReadyAsync(Token);
+        (await _broker.ExecAsync(["rabbitmqctl", "delete_queue", "recovery-again"], Token)).ExitCode.Should().Be(0);
+        await Task.Delay(5000, Token);
+        var clock = Stopwatch.StartNew();
+        await (wholeHub ? control.StopAsync(Token) : again.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(60), Token);
+        TestContext.Current.TestOutputHelper?.WriteLine($"MEASURED failing rebuild: {clock.Elapsed.TotalSeconds:F2} s");
+        clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "no handler runs");
+        await control.StopAsync(CancellationToken.None);
+    }
+
+    /// <summary>
+    ///     A queue is stopped while its handler runs and its listener is disconnected on an open connection for longer than
+    ///     the stop waits for it: the channel stays open until the handler ends, and its message is acknowledged on
+    ///     it, so that the next registration does not get it again.
+    ///     <para>
+    ///         How it gets there: every time a handler held since a loss ends, Wolverine takes the late report for a
+    ///         failed channel. From the third time within 30 s on it waits 2 s before it rebuilds the listener, and
+    ///         the running handler keeps its channel during that time.
+    ///     </para>
+    /// </summary>
+    [Fact]
+    public async Task QueueStoppedDuringItsRunWhileItsListenerWaitsForARebuild_KeepsTheChannelUntilTheRunEnds()
+    {
+        const string consumers = "again=1, held=1";
+        var log = new EntryLog("did not consume again within");
+        await using var provider = BuildProvider(log);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var heldEnds = new ConcurrentQueue<TaskCompletionSource>();
+        var laterRuns = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var laterEnds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handled = new ConcurrentQueue<string>();
+        try
+        {
+            await Register("held", async item =>
+            {
+                // The runs the broker delivers again after a loss are not held.
+                if (item.Id == $"round {heldEnds.Count + 1}")
+                {
+                    var end = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    heldEnds.Enqueue(end);
+                    await end.Task;
+                }
+            }).WaitUntilReadyAsync(Token);
+            var old = Register("again", async item =>
+            {
+                handled.Enqueue("old " + item.Id);
+                laterRuns.TrySetResult();
+                await laterEnds.Task;
+            });
+            await old.WaitUntilReadyAsync(Token);
+
+            for (var round = 1; round <= 3; round++)
+            {
+                await await hub.SendAsync(new Uri("queue:held"), new Item($"round {round}"), Token);
+                await TestHelpers.WaitForCondition(() => heldEnds.Count == round, TimeSpan.FromSeconds(20));
+                await LoseConnectionsAsync();
+                (await WaitForConsumersAsync(consumers, RecoveryLimit)).Should().Be(consumers);
+                if (round == 3)
+                {
+                    await await hub.SendAsync(new Uri("queue:again"), new Item("later"), Token);
+                    await laterRuns.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+                }
+
+                heldEnds.Last().TrySetResult();
+                await Task.Delay(round == 3 ? 300 : 2500, Token);
+            }
+
+            var stop = old.DisposeAsync().AsTask();
+            var current = Register("again", item =>
+            {
+                handled.Enqueue("new " + item.Id);
+                return Task.CompletedTask;
+            });
+            await Task.Delay(TimeSpan.FromSeconds(6), Token);
+            TestContext.Current.TestOutputHelper?.WriteLine($"MEASURED limit reached {log.Count} times, handled {string.Join(", ", handled)}");
+            stop.IsCompleted.Should().BeFalse("the handler still runs");
+            handled.Should().Equal(["old later"], "its channel is open, so the broker does not deliver the message again");
+
+            var clock = Stopwatch.StartNew();
+            laterEnds.TrySetResult();
+            await stop.WaitAsync(TimeSpan.FromSeconds(60), Token);
+            await current.WaitUntilReadyAsync(Token).WaitAsync(RecoveryLimit, Token);
+            clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "no handler runs any more");
+            await Task.Delay(TimeSpan.FromSeconds(8), Token);
+            handled.Should().Equal(["old later"], "the run was acknowledged on its channel");
+            (await ConsumersAsync()).Should().Be(consumers);
+            log.Count.Should().BePositive("the stop has to run into the limit, else this test proves nothing");
+        }
+        finally
+        {
+            foreach (var end in heldEnds)
+            {
+                end.TrySetResult();
+            }
+
+            laterEnds.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+
+        EndpointHandle Register(string queue, Func<Item, Task> handler) =>
+            control.RegisterRoutedEventConsumer<Item>(queue, (item, _) => handler(item), RoutedEventConsumerOptions.Default);
+    }
+
+    /// <summary>Counts the log entries of the hub that contain a text, at every level.</summary>
+    private sealed class EntryLog(string text) : ILoggerProvider, ILogger
+    {
+        private int _count;
+
+        public int Count => _count;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).Contains(text, StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Dispose()
+        {
+        }
     }
 
     /// <summary>
@@ -478,7 +692,7 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         {
             if (log != null)
             {
-                b.AddProvider(log);
+                b.SetMinimumLevel(LogLevel.Debug).AddProvider(log);
             }
         });
         services.Configure<DistributionEventHubOptions>(o =>

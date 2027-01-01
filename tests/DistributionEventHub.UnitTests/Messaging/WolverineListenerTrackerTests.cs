@@ -131,6 +131,10 @@ public class WolverineListenerTrackerTests
         Open(tracker, new FakeListener(Queue));
         tracker.CreateLogger(Category).LogError("Error trying to start a new Rabbit MQ channel for {Endpoint}", listener);
         next.IsCompleted.Should().BeFalse("another listener, and a channel that did not open");
+        // Also an information with the listener as a value, but written after the rebuild, without a new channel.
+        tracker.CreateLogger(Category)
+            .LogInformation("Rebuilt Rabbit MQ {Role} agent {Agent} after a failed connection recovery", "Listening", listener);
+        next.IsCompleted.Should().BeFalse("the entry after a rebuild does not open a channel");
 
         Open(tracker, listener);
         next.IsCompleted.Should().BeTrue();

@@ -287,14 +287,30 @@ running handler (`InlineReceiver.DrainAsync`), and a stopped endpoint would clos
 once more when a handler held since the loss ends: the client tells the channels behind it about the loss only then, and
 Wolverine takes that for a new failure. The rebuild closes the channel the stop waits for and consumes again on a new one.
 `WolverineListenerTracker.NextChannel` reports the new channel; the stop then waits until the listener consumes and stops it
-there. A listener the hub is stopping when the connection is lost is disposed before the recovery
-(`AbandonLostChannelAsync`), so Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
+there.
+
+**That wait ends after 1 s** (`RebuildLimit`), or at once when the connection is lost. When the limit is reached, the stop
+sends no cancel that waits for its answer: the new channel can be open without a consumer, and the answer would never
+come. It goes on to the drain, which still waits for a running handler, and then disposes the listener. A rebuild that is
+already under way can still end after that; the consumer it brings up is cancelled (`WolverineListenerTracker.Ended`). The
+limit does not have to be longer than a rebuild. A longer wait would not help: a listener whose rebuild fails again and
+again, and one that was asked to stop before the client told it about the loss, do not consume again on this connection,
+and both look the same from outside as a slow rebuild.
+
+A listener the hub is stopping when the connection is lost is disposed before the recovery (`AbandonLostChannelAsync`), so
+Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
 
 What remains: when Wolverine rebuilds a listener in exactly the microseconds in which the hub calls its `StopAsync`, it reads
 the switch as on and can still wait without a limit. Then the queues behind have no consumer until the next
 lost connection or restart. The public API of Wolverine 7.4.2 offers no switch per listener. Read in the code, never seen.
 
-On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync`, the level of the log entry "Opened a new
+What also remains: **a rebuild closes the channel under a handler that still runs, and its message is handled again**, with
+and without a stop. Wolverine pauses before the rebuild when a channel fails again within 30 s: 1 s the second time, 2 s the
+third time. A stop keeps the channel only when it reaches `RebuildLimit` before that pause is over, as after the third
+failure. With a pause of 1 s the message was handled twice in every measured run. When the queue was registered again
+in that moment, the new registration was ready 10 s late in 1 of 12 runs; it came up by itself, without a lost message.
+
+On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync`, the text of the log entry "Opened a new
 channel" (`WolverineListenerTracker`) and the value `ListeningConnectionAlive` of its RabbitMQ health check (it tells that a
 stopped listener lost its connection) again. Tests: `QuickRedeployTests`; its sweep over all kinds of endpoints runs only on
 purpose (`docs/TEST-CONCEPT.md`).
@@ -1099,7 +1115,8 @@ handler may take a message.
 **On an upgrade of Wolverine** check this against its source. Read in WolverineFx.RabbitMQ **7.4.2**: `RabbitMqChannelAgent`
 (category `Wolverine.RabbitMQ.Internal.RabbitMqListener`) logs `Opened a new channel for Wolverine endpoint {Endpoint}` or
 `Error trying to start a new Rabbit MQ channel for {Endpoint}` with the listener itself as `Endpoint`. Text and name do not
-matter, only that the listener is a value of an entry of a `Wolverine.RabbitMQ` category. If Wolverine disposes the listener
+matter for this, only that the listener is a value of an entry of a `Wolverine.RabbitMQ` category (`NextChannel` needs the
+beginning of the first text). If Wolverine disposes the listener
 of a failed start by itself, the class can go. `FailedStartTests` fails when neither holds.
 
 When the listener of a failed start is not found, the host logs a warning (`The listener of the failed start of {Queue} was
