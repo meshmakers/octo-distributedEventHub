@@ -119,6 +119,24 @@ public class WolverineListenerTrackerTests
         await listener.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
+    /// <summary>A stop waits for it: only a channel this listener opens from now on ends the wait, and only one wait.</summary>
+    [Fact]
+    public void NextChannel_EndsWithTheNextChannelOfThisListenerOnly()
+    {
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { }));
+        var listener = new FakeListener(Queue);
+        Open(tracker, listener);
+        var next = tracker.NextChannel(listener);
+
+        Open(tracker, new FakeListener(Queue));
+        tracker.CreateLogger(Category).LogError("Error trying to start a new Rabbit MQ channel for {Endpoint}", listener);
+        next.IsCompleted.Should().BeFalse("another listener, and a channel that did not open");
+
+        Open(tracker, listener);
+        next.IsCompleted.Should().BeTrue();
+        tracker.NextChannel(listener).IsCompleted.Should().BeFalse("it waits for the one after that");
+    }
+
     private static void Open(WolverineListenerTracker tracker, FakeListener listener, string category = Category) =>
         tracker.CreateLogger(category).LogInformation("Opened a new channel for Wolverine endpoint {Endpoint}", listener);
 

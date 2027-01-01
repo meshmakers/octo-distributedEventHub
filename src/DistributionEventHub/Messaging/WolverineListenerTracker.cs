@@ -18,6 +18,7 @@ namespace Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 ///         start of a listener logs either "Opened a new channel for Wolverine endpoint {Endpoint}" or "Error trying to start
 ///         a new Rabbit MQ channel for {Endpoint}", with the listener itself as the value of <c>Endpoint</c>. The texts and the
 ///         name do not matter here, only that the listener is a value of an entry of a <c>Wolverine.RabbitMQ</c> category.
+///         <see cref="NextChannel" /> also needs the level: only the entry of an opened channel is an information.
 ///     </para>
 ///     <para>
 ///         On an upgrade of Wolverine: check that this still holds, or whether a failed start disposes its listener now
@@ -42,6 +43,8 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
         public bool Watched { get; set; }
 
         public long WatchedUntil { get; set; }
+
+        public TaskCompletionSource? NextChannel { get; set; }
     }
 
     /// <summary>
@@ -94,7 +97,21 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
         }
     }
 
-    private void Observe(IListener listener)
+    /// <summary>
+    ///     Ends when this listener opens its next channel, that is, when Wolverine rebuilds it: what was asked on the
+    ///     channel before gets no answer any more, and the listener is about to consume again.
+    /// </summary>
+    public Task NextChannel(IListener listener)
+    {
+        lock (_lock)
+        {
+            var mark = _marks.GetOrCreateValue(listener);
+            mark.NextChannel ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return mark.NextChannel.Task;
+        }
+    }
+
+    private void Observe(IListener listener, bool openedChannel)
     {
         if (!Enabled)
         {
@@ -105,6 +122,12 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
         {
             if (_marks.TryGetValue(listener, out var mark))
             {
+                if (openedChannel)
+                {
+                    mark.NextChannel?.TrySetResult();
+                    mark.NextChannel = null;
+                }
+
                 if (mark.Ended)
                 {
                     Watch(listener, mark);
@@ -191,7 +214,7 @@ internal sealed class WolverineListenerTracker(ILoggerFactory inner) : ILoggerFa
                 {
                     if (value.Value is IListener listener)
                     {
-                        tracker.Observe(listener);
+                        tracker.Observe(listener, logLevel == LogLevel.Information);
                     }
                 }
             }

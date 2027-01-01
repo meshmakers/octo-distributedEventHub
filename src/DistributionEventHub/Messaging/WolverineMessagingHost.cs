@@ -138,6 +138,13 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     private IWolverineRuntime? _runtime;
     private RabbitMqTransport? _transport;
     private WolverineListenerTracker? _listeners;
+
+    /// <summary>
+    ///     Tells whether the connection of the listeners is lost (<see cref="IsListeningConnectionLostAsync" />). Like
+    ///     <see cref="_listeners" /> it stays until the next host starts: the listeners of a host are stopped after
+    ///     <see cref="_runtime" /> was cleared.
+    /// </summary>
+    private WolverineTransportHealthCheck? _connectionHealth;
     private CancellationTokenSource? _running;
 
     /// <summary>
@@ -238,7 +245,9 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
                     // hear that the message was lost. The synchronous one throws, and SendToExchangeAsync retries it.
                     opts.Durability.UseSyncRetryBlock = true;
                     // While the host runs, the channel of a stopped endpoint stays open until its handlers are done
-                    // (StopAgentAsync). UseHostDrainTimeout sets the limit for the stop of the host.
+                    // (StopAgentAsync). UseHostDrainTimeout sets the limit for the stop of the host. A limit here
+                    // would also end the wait for a running handler (InlineReceiver.DrainAsync): its channel would close
+                    // under it, and the broker would deliver its message again.
                     opts.Durability.DrainTimeout = Timeout.InfiniteTimeSpan;
                     // Every handler is a pre-built MessageHandler: there is no code to generate, so Roslyn is not needed.
                     opts.CodeGeneration.TypeLoadMode = JasperFx.CodeGeneration.TypeLoadMode.Static;
@@ -293,6 +302,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             _listeners = listeners;
             _runtime = host.Services.GetRequiredService<IWolverineRuntime>();
             _transport = _runtime.Options.Transports.GetOrCreate<RabbitMqTransport>();
+            _connectionHealth = _transport.BuildHealthCheck(_runtime);
             _host = host;
         }
         finally
@@ -1103,7 +1113,7 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
         queue.ConsumerDispatchConcurrency = limit;
         // Off while the listener runs. After a lost connection Wolverine stops and rebuilds its listeners one after the other,
         // and on a recovered channel no cancel-ok reaches the consumer: with DrainTimeout infinite the wait for it would
-        // never end, and every queue behind would stay without a consumer. Only our own stop waits (EndConsumerAsync).
+        // never end, and every queue behind would stay without a consumer. Only our own stop waits (CancelConsumerAsync).
         queue.DrainWaitForPrefetch = false;
 
         foreach (var messageHandler in spec.AllHandlers)
@@ -1262,23 +1272,29 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
     }
 
     /// <summary>
+    ///     How long a stop waits for a listener that is not connected while its connection is open. Either Wolverine is just
+    ///     rebuilding it (a few round trips to the broker), or nothing happens any more. When a rebuild takes longer, the
+    ///     listener is disposed during it, and <see cref="WolverineListenerTracker.Ended" /> cancels what it still brings up.
+    /// </summary>
+    private static readonly TimeSpan RebuildLimit = TimeSpan.FromSeconds(1);
+
+    private readonly Lock _drainWaitLock = new();
+
+    /// <summary>
     ///     Cancels the consumer of a listener and waits until the last message the broker pushed to it is being handled.
     ///     Only then may the listener be stopped: a stopped one hands a message that still arrives back as a published copy,
     ///     and when its channel closes before the original is acknowledged, the broker delivers the original as well.
     ///     <para>
-    ///         <see cref="IListener.StopAsync" /> waits for the cancel-ok, because
-    ///         <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> is switched on here. The next registration of the queue starts
-    ///         after this stop and switches it off again (<see cref="BuildEndpoint" />). When the connection is lost meanwhile,
-    ///         <see cref="AbandonLostChannelAsync" /> takes the listener away before Wolverine could rebuild it and wait as
-    ///         well.
+    ///         No message waits in this process behind a running one (<see cref="ConsumptionLimit" />), so the old handler
+    ///         starts nothing more than what was on its way. The wait ends when the channel is lost, and the client gives up
+    ///         on a broker that does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as
+    ///         long as that handler, like the stop that follows. The callers limit both together.
     ///     </para>
     ///     <para>
-    ///         No message waits in this process behind a running one (<see cref="ConsumptionLimit" />), so the old handler
-    ///         starts nothing more than what was on its way. The wait ends when the channel is lost, and the client gives up on a broker that
-    ///         does not answer after 20 s. Behind a handler that occupies the whole endpoint it lasts as long as that handler,
-    ///         like the stop that follows. The callers limit both together. Never end it by a look at the connection state of
-    ///         the listener, which can be wrong (<see cref="AbandonLostChannelAsync" />): the stop that follows would send a
-    ///         second cancel, and only one of the two gets its answer.
+    ///         Wolverine can rebuild the listener during the stop: after a lost connection, one listener after the other, and
+    ///         once more when a handler held since the loss ends, because the client tells the channels behind it only
+    ///         then. The rebuild closes the channel that was asked, so its answer never comes, and the listener consumes
+    ///         again on the new one. Then it is stopped again there.
     ///     </para>
     /// </summary>
     private async Task EndConsumerAsync(IListener? listener, Endpoint endpoint)
@@ -1288,20 +1304,113 @@ internal sealed class WolverineMessagingHost : IEventMessaging, IEventEndpointSt
             return;
         }
 
-        if (endpoint is RabbitMqQueue queue)
-        {
-            queue.DrainWaitForPrefetch = true;
-        }
-
+        // Those of the host of this listener: a stop can outlast it.
+        var listeners = _listeners;
+        var connectionHealth = _connectionHealth;
         try
         {
-            await listener.StopAsync().ConfigureAwait(false);
+            while (!await TryEndConsumerAsync(listener, endpoint, listeners, connectionHealth).ConfigureAwait(false))
+            {
+                _logger.LogDebug("The listener of {Queue} was rebuilt while it was stopped; stopping it again", endpoint.Uri);
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _logger.LogDebug(e, "Ending the consumer of {Queue} failed", endpoint.Uri);
+        }
+    }
+
+    /// <summary>False: the listener was rebuilt meanwhile and consumes again.</summary>
+    private async Task<bool> TryEndConsumerAsync(IListener listener, Endpoint endpoint, WolverineListenerTracker? listeners,
+        WolverineTransportHealthCheck? connectionHealth)
+    {
+        var rebuilt = listeners?.NextChannel(listener) ?? Task.Delay(Timeout.Infinite);
+        if (!IsConsuming(listener) && await ConsumesAgainAsync(listener, connectionHealth).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        // Only a new channel ends the wait early, never a look at the connection state of the listener, which can be wrong
+        // (AbandonLostChannelAsync): the stop that follows would send a second cancel, and only one of the two gets its
+        // answer.
+        var cancel = CancelConsumerAsync(listener, endpoint);
+        if (await Task.WhenAny(cancel, rebuilt).ConfigureAwait(false) == cancel)
+        {
             await Task.Delay(LastDeliveriesPause).ConfigureAwait(false);
+        }
+
+        if (!rebuilt.IsCompleted && IsConsuming(listener))
+        {
+            return true;
+        }
+
+        return !await ConsumesAgainAsync(listener, connectionHealth).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Cancels the consumer and waits for the cancel-ok, because <see cref="RabbitMqQueue.DrainWaitForPrefetch" /> is on
+    ///     during the call; Wolverine reads it before the call returns its task. It is off again right then, not after
+    ///     the wait: Wolverine stops a listener itself when it rebuilds it after a lost connection, and with the switch on
+    ///     it would wait without a limit for an answer that does not come, and all listeners behind with it.
+    /// </summary>
+    private async Task CancelConsumerAsync(IListener listener, Endpoint endpoint)
+    {
+        try
+        {
+            ValueTask stop;
+            // Two stops of a queue can overlap (one that still waits for its handler, and that of the next registration).
+            lock (_drainWaitLock)
+            {
+                SetDrainWait(endpoint, true);
+                try
+                {
+                    stop = listener.StopAsync();
+                }
+                finally
+                {
+                    SetDrainWait(endpoint, false);
+                }
+            }
+
+            await stop.ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             _logger.LogDebug(e, "Cancelling the consumer of {Queue} failed", endpoint.Uri);
         }
+    }
+
+    private static void SetDrainWait(Endpoint endpoint, bool wait)
+    {
+        if (endpoint is RabbitMqQueue queue)
+        {
+            queue.DrainWaitForPrefetch = wait;
+        }
+    }
+
+    /// <summary>Wolverine reports a listener as connected only when its rebuild is through and it consumes.</summary>
+    private static bool IsConsuming(IListener listener) =>
+        listener is not IReportConnectionState state || state.ConnectionState == TransportConnectionState.Connected;
+
+    /// <summary>
+    ///     Waits for a rebuild that is under way (<see cref="RebuildLimit" />). On a lost connection there is none, and the
+    ///     stop must not take longer: a host whose login was refused has to end before its client tries the login again.
+    /// </summary>
+    private static async Task<bool> ConsumesAgainAsync(IListener listener, WolverineTransportHealthCheck? connectionHealth)
+    {
+        var end = Environment.TickCount64 + (long)RebuildLimit.TotalMilliseconds;
+        while (!IsConsuming(listener))
+        {
+            if (Environment.TickCount64 >= end ||
+                connectionHealth != null && await IsListeningConnectionLostAsync(connectionHealth).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20)).ConfigureAwait(false);
+        }
+
+        return true;
     }
 
     /// <summary>

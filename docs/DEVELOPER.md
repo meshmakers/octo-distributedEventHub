@@ -275,16 +275,29 @@ whether a delivery is still between dispatcher and handler. The wait ends when t
 gives up on a broker that does not answer after 20 s; the 30 s above hold for all of it together. When the connection is
 lost or the broker does not answer in that moment, a message can still be delivered twice, as with every lost connection.
 
-**Only the hub's own stop waits for the cancel-ok** (`RabbitMqQueue.DrainWaitForPrefetch`: off in `BuildEndpoint`, on in
-`EndConsumerAsync`). After a lost connection Wolverine stops and rebuilds its listeners one after the other. On a recovered
-channel the cancel-ok reaches no consumer, so a wait for it ends only with `DrainTimeout`, which is infinite while the host
-runs: every queue behind would stay without a consumer. With the wait off, all queues have their consumer back within
-seconds, also while a handler still runs on the lost connection. A listener the hub is stopping when the connection is lost
-is disposed before the recovery (`AbandonLostChannelAsync`), so Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
+**Only the hub's own stop waits for the cancel-ok** (`RabbitMqQueue.DrainWaitForPrefetch`: on only while
+`CancelConsumerAsync` calls `RabbitMqListener.StopAsync`, which reads it before its first await). After a lost connection
+Wolverine stops and rebuilds its listeners one after the other. On a recovered channel the cancel-ok reaches no consumer, so a
+wait for it ends only with `DrainTimeout`, which is infinite while the host runs: every queue behind would stay without a
+consumer. With the wait off, all queues have their consumer back within seconds, also while a handler still runs on the lost
+connection or a queue is stopped during the recovery. `DrainTimeout` must stay infinite: the same value limits the wait for a
+running handler (`InlineReceiver.DrainAsync`), and a stopped endpoint would close the channel under a run that takes longer.
 
-On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync` and the value `ListeningConnectionAlive` of
-its RabbitMQ health check (it tells that a stopped listener lost its connection) again. Tests: `QuickRedeployTests`; its
-sweep over all kinds of endpoints runs only on purpose (`docs/TEST-CONCEPT.md`).
+**A stop is repeated when Wolverine rebuilds the listener during it** (`EndConsumerAsync`). That happens in the recovery, and
+once more when a handler held since the loss ends: the client tells the channels behind it about the loss only then, and
+Wolverine takes that for a new failure. The rebuild closes the channel the stop waits for and consumes again on a new one.
+`WolverineListenerTracker.NextChannel` reports the new channel; the stop then waits until the listener consumes and stops it
+there. A listener the hub is stopping when the connection is lost is disposed before the recovery
+(`AbandonLostChannelAsync`), so Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
+
+What remains: when Wolverine rebuilds a listener in exactly the microseconds in which the hub calls its `StopAsync`, it reads
+the switch as on and can still wait without a limit. Then the queues behind have no consumer until the next
+lost connection or restart. The public API of Wolverine 7.4.2 offers no switch per listener. Read in the code, never seen.
+
+On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync`, the level of the log entry "Opened a new
+channel" (`WolverineListenerTracker`) and the value `ListeningConnectionAlive` of its RabbitMQ health check (it tells that a
+stopped listener lost its connection) again. Tests: `QuickRedeployTests`; its sweep over all kinds of endpoints runs only on
+purpose (`docs/TEST-CONCEPT.md`).
 
 ### 3. Command Client (Request/Response)
 

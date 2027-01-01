@@ -5,6 +5,7 @@ using Meshmakers.Octo.Common.DistributionEventHub.Configuration.Options;
 using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Testcontainers.RabbitMq;
 using Xunit;
 
@@ -204,14 +205,282 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
             control.RegisterRoutedEventConsumer<Item>(queue, (item, _) => handler(item), options);
     }
 
+    /// <summary>
+    ///     A queue is stopped after the client recovered the connection and before Wolverine rebuilt its listener (the rebuild
+    ///     of the listener before it is held up): the rebuild of the others does not wait for that stop, and the
+    ///     stopped listener does not stay.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task QueueStoppedBeforeWolverineRebuildsIt_TheQueuesBehindItHaveTheirConsumerBack(bool registeredAgain)
+    {
+        var expected = $"after-1=1, after-2=1, again={(registeredAgain ? 1 : 0)}, held=1";
+        using var gate = new RebuildGate();
+        await using var provider = BuildProvider(gate);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        await control.StartAsync(Token);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await Register("held", () => running.TrySetResult() ? release.Task : Task.CompletedTask).WaitUntilReadyAsync(Token);
+            var old = Register("again", () => Task.CompletedTask);
+            await old.WaitUntilReadyAsync(Token);
+            await Register("after-1", () => Task.CompletedTask).WaitUntilReadyAsync(Token);
+            await Register("after-2", () => Task.CompletedTask).WaitUntilReadyAsync(Token);
+            await await provider.GetRequiredService<IDistributionEventHubService>()
+                .SendAsync(new Uri("queue:held"), new Item("long"), Token);
+            await running.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+
+            gate.Close("held");
+            await LoseConnectionsAsync();
+            await gate.Reached.WaitAsync(RecoveryLimit, Token);
+            var clock = Stopwatch.StartNew();
+            var stop = old.DisposeAsync().AsTask();
+            var current = registeredAgain ? Register("again", () => Task.CompletedTask) : null;
+            // Longer than the stop waits for a rebuild that is under way: it has asked the broker when the rebuild comes.
+            await Task.Delay(TimeSpan.FromSeconds(1.5), Token);
+            gate.Open();
+
+            (await WaitForConsumersAsync(expected, RecoveryLimit)).Should().Be(expected, "the long run is still held");
+            await stop.WaitAsync(TimeSpan.FromSeconds(10), Token);
+            if (current != null)
+            {
+                await current.WaitUntilReadyAsync(Token).WaitAsync(TimeSpan.FromSeconds(10), Token);
+            }
+
+            TestContext.Current.TestOutputHelper?.WriteLine($"stopped after {clock.Elapsed.TotalSeconds:F1} s");
+            release.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(10), Token);
+            (await ConsumersAsync()).Should().Be(expected, "the end of the long run changes nothing");
+        }
+        finally
+        {
+            gate.Open();
+            release.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+
+        EndpointHandle Register(string queue, Func<Task> handler) =>
+            control.RegisterRoutedEventConsumer<Item>(queue, (_, _) => handler(), RoutedEventConsumerOptions.Default);
+    }
+
+    /// <summary>
+    ///     A handler held since the loss ends, and Wolverine rebuilds the listeners of the other queues once more, because
+    ///     the client tells their channels about the loss only then. They are redeployed under constant messages just when
+    ///     their new channel is open and nothing consumes on it yet (the rebuild is held up there): only the new
+    ///     registration consumes, and every message is handled once.
+    /// </summary>
+    [Fact]
+    public async Task QueuesRedeployedWhileWolverineRebuildsThem_OnlyTheNewRegistrationsConsume()
+    {
+        const string expected = "after-1=1, after-2=1, again=1, held=1";
+        var clock = Stopwatch.StartNew();
+        var handled = new ConcurrentQueue<(string Queue, string Id, bool Old, TimeSpan At)>();
+        var sent = new ConcurrentQueue<(string Queue, string Id)>();
+        await RunWhileRebuiltAsync(async (control, hub, old, gate) =>
+        {
+            using var done = new CancellationTokenSource();
+            var sending = Task.Run(async () =>
+            {
+                for (var i = 1; !done.IsCancellationRequested; i++)
+                {
+                    foreach (var queue in old.Keys)
+                    {
+                        var id = $"{queue} {i}";
+                        await await hub.SendAsync(new Uri("queue:" + queue), new Item(id), Token);
+                        sent.Enqueue((queue, id));
+                    }
+
+                    await Task.Delay(50, Token);
+                }
+            }, Token);
+
+            var redeploy = Stopwatch.StartNew();
+            var ready = old.ToDictionary(o => o.Key, o => RedeployAsync(o.Key, o.Value));
+            await Task.Delay(300, Token);
+            gate.Open();
+            await Task.WhenAll(ready.Values).WaitAsync(TimeSpan.FromSeconds(60), Token);
+            redeploy.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "the stop does not wait for the closed channel");
+            await Task.Delay(TimeSpan.FromSeconds(3), Token);
+            for (var i = 0; i < 5; i++)
+            {
+                (await ConsumersAsync()).Should().Be(expected, "the old listeners do not come back");
+                await Task.Delay(1000, Token);
+            }
+
+            await done.CancelAsync();
+            await sending;
+            await TestHelpers.WaitForCondition(() => sent.All(s => handled.Any(h => h.Id == s.Id)), TimeSpan.FromSeconds(20));
+            await Task.Delay(2000, Token);
+            handled.Select(h => h.Id).Should().BeEquivalentTo(sent.Select(s => s.Id), "each is handled once");
+            foreach (var (queue, task) in ready)
+            {
+                var readyAt = await task;
+                handled.Where(h => h.Queue == queue && h.Old && h.At > readyAt).Should().BeEmpty("{0} has a new handler", queue);
+                handled.Should().Contain(h => h.Queue == queue && !h.Old);
+            }
+
+            async Task<TimeSpan> RedeployAsync(string queue, EndpointHandle handle)
+            {
+                var stop = handle.DisposeAsync().AsTask();
+                await Register(control, queue, false).WaitUntilReadyAsync(Token);
+                var at = clock.Elapsed;
+                await stop;
+                return at;
+            }
+        }, (control, queue) => Register(control, queue, true));
+
+        EndpointHandle Register(IEventHubControl control, string queue, bool old) =>
+            control.RegisterRoutedEventConsumer<Item>(queue, (item, _) =>
+            {
+                handled.Enqueue((queue, item.Id, old, clock.Elapsed));
+                return Task.CompletedTask;
+            }, RoutedEventConsumerOptions.Default);
+    }
+
+    /// <summary>The same moment, but the whole hub stops: no handler runs any more, so it does not wait for anything.</summary>
+    [Fact]
+    public async Task HubStoppedWhileWolverineRebuildsItsListeners_StopsWithinSeconds()
+    {
+        await RunWhileRebuiltAsync(async (control, _, _, gate) =>
+        {
+            var clock = Stopwatch.StartNew();
+            var stop = control.StopAsync(Token);
+            await Task.Delay(300, Token);
+            gate.Open();
+            await stop.WaitAsync(TimeSpan.FromSeconds(60), Token);
+            clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "no handler runs");
+            (await ConsumersAsync()).Should().NotContain("=1");
+        }, (control, queue) => control.RegisterRoutedEventConsumer<Item>(queue, (_, _) => Task.CompletedTask,
+            RoutedEventConsumerOptions.Default));
+    }
+
+    /// <summary>
+    ///     Loses the connection while the handler of "held" runs, waits until every queue has its consumer back, lets the
+    ///     handler end and calls <paramref name="act" /> when Wolverine has opened a new channel for each of the other
+    ///     queues. Their rebuild goes on when the gate opens.
+    /// </summary>
+    private async Task RunWhileRebuiltAsync(
+        Func<IEventHubControl, IDistributionEventHubService, Dictionary<string, EndpointHandle>, RebuildGate, Task> act,
+        Func<IEventHubControl, string, EndpointHandle> register)
+    {
+        string[] queues = ["after-1", "after-2", "again"];
+        using var gate = new RebuildGate();
+        await using var provider = BuildProvider(gate);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await control.RegisterRoutedEventConsumer<Item>("held",
+                    (_, _) => running.TrySetResult() ? release.Task : Task.CompletedTask, RoutedEventConsumerOptions.Default)
+                .WaitUntilReadyAsync(Token);
+            var handles = new Dictionary<string, EndpointHandle>();
+            foreach (var queue in queues)
+            {
+                handles[queue] = register(control, queue);
+                await handles[queue].WaitUntilReadyAsync(Token);
+            }
+
+            await await hub.SendAsync(new Uri("queue:held"), new Item("long"), Token);
+            await running.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            await LoseConnectionsAsync();
+            const string recovered = "after-1=1, after-2=1, again=1, held=1";
+            (await WaitForConsumersAsync(recovered, RecoveryLimit)).Should().Be(recovered);
+            await Task.Delay(1000, Token);
+
+            gate.Close(queues);
+            release.TrySetResult();
+            await gate.Reached.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            await act(control, hub, handles, gate);
+        }
+        finally
+        {
+            gate.Open();
+            release.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    ///     Holds up the rebuild of listeners in the log entry Wolverine writes when it has opened their new channel, before
+    ///     they consume on it. Each queue is held up once.
+    /// </summary>
+    private sealed class RebuildGate : ILoggerProvider, ILogger
+    {
+        private readonly Lock _lock = new();
+        private readonly ManualResetEventSlim _open = new(true);
+        private readonly HashSet<string> _waitFor = [];
+        private TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The rebuild of every queue of the last <see cref="Close" /> is held up.</summary>
+        public Task Reached => _reached.Task;
+
+        public void Close(params string[] queues)
+        {
+            lock (_lock)
+            {
+                _reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waitFor.UnionWith(queues.Select(q => "/recovery-" + q));
+                _open.Reset();
+            }
+        }
+
+        public void Open() => _open.Set();
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var text = formatter(state, exception);
+            if (!text.StartsWith("Opened a new channel for Wolverine endpoint", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                if (_waitFor.RemoveWhere(q => text.EndsWith(q, StringComparison.Ordinal)) == 0)
+                {
+                    return;
+                }
+
+                if (_waitFor.Count == 0)
+                {
+                    _reached.TrySetResult();
+                }
+            }
+
+            _open.Wait(TimeSpan.FromSeconds(60));
+        }
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
+
+        /// <summary>Opens it, and keeps the event usable: a listener may still log while the hub ends.</summary>
+        public void Dispose() => _open.Set();
+    }
+
     private static RoutedEventConsumerOptions Options(bool serial) => serial
         ? new RoutedEventConsumerOptions { PrefetchCount = 1, ConcurrentMessageLimit = 1 }
         : RoutedEventConsumerOptions.Default;
 
-    private ServiceProvider BuildProvider()
+    private ServiceProvider BuildProvider(ILoggerProvider? log = null)
     {
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(b =>
+        {
+            if (log != null)
+            {
+                b.AddProvider(log);
+            }
+        });
         services.Configure<DistributionEventHubOptions>(o =>
         {
             o.InstancePrefix = "recovery";
