@@ -31,6 +31,9 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
     /// </summary>
     private static readonly TimeSpan RecoveryLimit = TimeSpan.FromSeconds(30);
 
+    /// <summary>After a second loss: another recovery, or a few rounds of the supervisor until it replaces the connection.</summary>
+    private static readonly TimeSpan SecondLossLimit = TimeSpan.FromSeconds(60);
+
     private readonly RabbitMqContainer _broker = new RabbitMqBuilder("rabbitmq:3-management")
         .WithUsername("guest").WithPassword("guest").Build();
 
@@ -96,6 +99,69 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
             var handle = control.RegisterRoutedEventConsumer<Item>(queue, (_, _) => handler(), options);
             await handle.WaitUntilReadyAsync(Token);
             return handle;
+        }
+    }
+
+    /// <summary>
+    ///     The connection is lost a second time while the client still recovers it from the first loss, which includes
+    ///     Wolverine's rebuild of the listeners. That rebuild is held up until the client knows about the second loss, so the
+    ///     second loss always falls into the recovery.
+    /// </summary>
+    [Fact]
+    public async Task ConnectionLostAgainDuringItsRecovery_EveryQueueHasItsConsumerBackAndHandlesMessages()
+    {
+        const string expected = "after-1=1, before=1, held=1";
+        using var gate = new RebuildGate();
+        await using var provider = BuildProvider(gate);
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handled = new ConcurrentQueue<string>();
+        string[] queues = ["before", "held", "after-1"];
+        try
+        {
+            foreach (var queue in queues)
+            {
+                await control.RegisterRoutedEventConsumer<Item>(queue, (item, _) =>
+                {
+                    // Only the first run is held: the broker delivers its message again after the loss.
+                    if (item.Id == "long" && running.TrySetResult())
+                    {
+                        return release.Task;
+                    }
+
+                    handled.Enqueue($"{queue} {item.Id}");
+                    return Task.CompletedTask;
+                }, Options(true)).WaitUntilReadyAsync(Token);
+            }
+
+            await await hub.SendAsync(new Uri("queue:held"), new Item("long"), Token);
+            await running.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+
+            gate.Close("before");
+            await LoseConnectionsAsync();
+            await gate.Reached.WaitAsync(RecoveryLimit, Token);
+            await LoseConnectionsDuringTheRecoveryAsync();
+            gate.Open();
+
+            (await WaitForConsumersAsync(expected, SecondLossLimit)).Should().Be(expected, "the long run is still held");
+            foreach (var queue in queues)
+            {
+                await await hub.SendAsync(new Uri("queue:" + queue), new Item("later"), Token);
+            }
+
+            await TestHelpers.WaitForCondition(() => queues.All(q => handled.Contains(q + " later")), TimeSpan.FromSeconds(20));
+            release.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(10), Token);
+            (await ConsumersAsync()).Should().Be(expected, "the end of the long run changes nothing");
+        }
+        finally
+        {
+            gate.Open();
+            release.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
         }
     }
 
@@ -897,6 +963,29 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         (await _broker.ExecAsync(["rabbitmqctl", "close_all_connections", "connection lost test"], Token))
             .ExitCode.Should().Be(0);
         await TestHelpers.WaitForConditionAsync(async () => !(await ConsumersAsync()).Contains("=1"), TimeSpan.FromSeconds(20));
+    }
+
+    /// <summary>
+    ///     Returns when the client knows that it lost the connections again. The broker drops a connection when the client has
+    ///     confirmed the close; right after that confirmation the client tells its own recovery about the loss.
+    /// </summary>
+    private async Task LoseConnectionsDuringTheRecoveryAsync()
+    {
+        var clock = Stopwatch.StartNew();
+        var lost = await ConnectionsAsync();
+        lost.Should().NotBeEmpty("the client is connected again");
+        (await _broker.ExecAsync(["rabbitmqctl", "close_all_connections", "connection lost again test"], Token))
+            .ExitCode.Should().Be(0);
+        await TestHelpers.WaitForConditionAsync(async () => !(await ConnectionsAsync()).Intersect(lost).Any(),
+            TimeSpan.FromSeconds(20));
+        await Task.Delay(1000, Token);
+        TestContext.Current.TestOutputHelper?.WriteLine($"lost again within {clock.Elapsed.TotalSeconds:F1} s");
+    }
+
+    private async Task<string[]> ConnectionsAsync()
+    {
+        var listed = await _broker.ExecAsync(["rabbitmqctl", "list_connections", "pid", "--no-table-headers"], Token);
+        return listed.Stdout.Split('\n', StringSplitOptions.TrimEntries).Where(l => l.StartsWith('<')).ToArray();
     }
 
     /// <summary>The consumers when they are as expected, else those at the end of the limit.</summary>
