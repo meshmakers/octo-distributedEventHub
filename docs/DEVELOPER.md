@@ -274,6 +274,14 @@ overtake a delivery. The 50 ms are a reserve, not a proof: no public API of Wolv
 whether a delivery is still between dispatcher and handler. The wait ends when the channel is lost, and the client
 gives up on a broker that does not answer after 20 s; the 30 s above hold for all of it together. When the connection is
 lost or the broker does not answer in that moment, a message can still be delivered twice, as with every lost connection.
+
+**Only the hub's own stop waits for the cancel-ok** (`RabbitMqQueue.DrainWaitForPrefetch`: off in `BuildEndpoint`, on in
+`EndConsumerAsync`). After a lost connection Wolverine stops and rebuilds its listeners one after the other. On a recovered
+channel the cancel-ok reaches no consumer, so a wait for it ends only with `DrainTimeout`, which is infinite while the host
+runs: every queue behind would stay without a consumer. With the wait off, all queues have their consumer back within
+seconds, also while a handler still runs on the lost connection. A listener the hub is stopping when the connection is lost
+is disposed before the recovery (`AbandonLostChannelAsync`), so Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
+
 On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync` and the value `ListeningConnectionAlive` of
 its RabbitMQ health check (it tells that a stopped listener lost its connection) again. Tests: `QuickRedeployTests`; its
 sweep over all kinds of endpoints runs only on purpose (`docs/TEST-CONCEPT.md`).

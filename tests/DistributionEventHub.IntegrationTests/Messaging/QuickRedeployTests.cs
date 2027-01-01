@@ -8,6 +8,7 @@ using Meshmakers.Octo.Common.DistributionEventHub.IntegrationTests.Fixtures;
 using Meshmakers.Octo.Common.DistributionEventHub.Messaging;
 using Meshmakers.Octo.Common.DistributionEventHub.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using Testcontainers.RabbitMq;
@@ -326,7 +327,8 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
     public async Task BrokerDoesNotAnswerTheStop_TheNextRegistrationStartsAfterThirtySeconds()
     {
         const string queue = "stop-no-answer";
-        await using var hub = await StartHubAsync();
+        var log = new RecoveryLog();
+        await using var hub = await StartHubAsync(log);
         var limit = hub.Provider.GetRequiredService<WolverineMessagingHost>().EndpointStopTimeout;
         limit.Should().Be(TimeSpan.FromSeconds(30));
         var old = hub.Control.RegisterRoutedEventConsumer<Ping>(queue, (m, _) =>
@@ -356,6 +358,9 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
         }
 
         stopped.Should().BeCloseTo(limit, TimeSpan.FromSeconds(4), "the stop waited for the broker, but not longer");
+        // Without the wait for the cancel-ok the stop takes as long here, because closing the channel waits as well.
+        log.Count("Timed out or errored waiting for prefetched messages to drain").Should().BePositive(
+            "the stop of an endpoint asks the broker to confirm the end of its consumer (log entry of Wolverine 7.4.2)");
         await ready.WaitAsync(TimeSpan.FromSeconds(30), Token);
         await sending;
         TestContext.Current.TestOutputHelper?.WriteLine($"stopped after {stopped}, registered after {clock.Elapsed}");
@@ -390,11 +395,10 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
     }
 
     /// <summary>
-    ///     A handler that still runs when the connection is lost keeps other queues of the process from getting their consumer
-    ///     back. It fails with and without a stop of its endpoint, and did so before an endpoint could be registered again.
+    ///     A handler that still runs when the connection is lost does not keep the other queues of the process from getting
+    ///     their consumer back, with and without a stop of its endpoint. Consumers at the broker: <c>QueueRecoveryTests</c>.
     /// </summary>
-    [Theory(Skip = "Known fault: while a handler runs on the lost connection, the client does not finish the recovery of the " +
-                   "channels behind it. Remove the skip with its fix.")]
+    [Theory]
     [InlineData(true, true)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -682,10 +686,16 @@ public sealed partial class QuickRedeployTests : IAsyncLifetime
         await _broker.DisposeAsync();
     }
 
-    private async Task<Hub> StartHubAsync()
+    private async Task<Hub> StartHubAsync(ILoggerProvider? log = null)
     {
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(b =>
+        {
+            if (log != null)
+            {
+                b.AddProvider(log);
+            }
+        });
         services.Configure<DistributionEventHubOptions>(o =>
         {
             o.InstancePrefix = "quick";

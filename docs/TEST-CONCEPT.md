@@ -45,6 +45,8 @@ developer's local broker.
   (`AGENTS.md`, `docs/command-endpoints.md`).
 - `Messaging/QuickRedeployTests.cs` stops endpoints and hubs just when messages arrive and counts by message that each is
   handled once. It starts a broker of its own per test and reads every publish and delivery from the broker's firehose.
+- `Messaging/QueueRecoveryTests.cs` closes all connections while a handler is held and counts the consumers per queue at the
+  broker, because the health checks stay healthy while a durable queue has none. A broker of its own per test.
 - Long sweeps are marked `Explicit = true`: the sweep of `QuickRedeployTests` and further points in time and log levels
   in `FailedStartTests` (one short representative of each runs always), and the stop of the hub on a frozen broker in
   `QuickRedeployTests` (no representative). They are listed as skipped, also in the CI. Run them after a change of the
