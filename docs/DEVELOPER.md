@@ -303,8 +303,14 @@ The limit does not have to be longer than a rebuild. A longer wait would not hel
 again, and one that was asked to stop before the client told it about the loss, do not consume again on this connection,
 and both look the same from outside as a slow rebuild.
 
-A listener the hub is stopping when the connection is lost is disposed before the recovery (`AbandonLostChannelAsync`), so
-Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
+A listener the hub is stopping when the connection is lost is disposed as soon as the hub sees the loss
+(`AbandonLostChannelAsync` looks once a second), normally before the recovery, so Wolverine does not rebuild it. Tests:
+`QueueRecoveryTests`.
+
+**That does not hold for a stop that begins in the last second or so before the client reconnects**, while a handler of that
+queue still runs: the connection is back before the hub looks. Wolverine then rebuilds the old listener. Until the handler
+ends, it hands every message of the queue back as a copy, again and again. Measured with a stop 0.1 to 0.9 s before the
+reconnect: 4 of 4 runs, about 90,000 publications for about 170 messages. No message was missing; one was handled twice.
 
 What remains: when Wolverine rebuilds a listener in exactly the microseconds in which the hub calls its `StopAsync`, it reads
 the switch as on and can still wait without a limit. Then the queues behind have no consumer until the next
@@ -1106,10 +1112,16 @@ Tests: `QueueRecoveryTests` (`ConnectionLostAgainDuringItsRecovery_…`, `Rebuil
 
 ### Event queues that go away while the broker runs
 
-A queue that goes away with its connection (exclusive, auto-delete or not durable) is not declared again by Wolverine
-when its listening connection is lost and recovered, or when the queue is deleted at the broker. The supervisor of the
+Wolverine alone does not bring back a queue that goes away with its connection (exclusive, auto-delete or not durable) when
+its listening connection is lost and recovered, or when the queue is deleted at the broker. The supervisor of the
 event host finds such queues and restarts their endpoint, which declares queue and bindings again. An exclusive queue can be
 declared only on the listening connection, so its restart waits until that is back.
+
+An exclusive auto-delete queue (a consumer on a topic exchange) is a special case: after a lost connection Wolverine does
+declare the queue again, but the bind that follows fails with 404, because the queue's own exchange is gone as well. The
+channel closes, nothing consumes, and every further attempt ends the same way. The supervisor then declares exchange, queue
+and bindings again; queue and consumer were back about 11 s after the loss. Events published until then are lost for this
+queue. Test: `QueueRecoveryTests.ConnectionLost_ATopicConsumerHasItsBindingsBackAndReceivesEachEventOnce`.
 
 | Queue | Found by | Why |
 |---|---|---|

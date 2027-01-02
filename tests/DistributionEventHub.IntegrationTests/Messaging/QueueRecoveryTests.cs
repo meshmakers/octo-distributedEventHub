@@ -106,14 +106,15 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
     /// <summary>
     ///     The connection is lost a second time while the client still recovers it from the first loss, which includes
     ///     Wolverine's rebuild of the listeners. That rebuild is held up until the client knows about the second loss, so the
-    ///     second loss always falls into the recovery.
+    ///     second loss always falls into the recovery. The exclusive per-instance queue (broadcasts) is gone after each loss.
     /// </summary>
     [Fact]
     public async Task ConnectionLostAgainDuringItsRecovery_EveryQueueHasItsConsumerBackAndHandlesMessages()
     {
-        const string expected = "after-1=1, before=1, held=1";
+        const string expected = "after-1=1, before=1, exclusive=1, held=1";
         using var gate = new RebuildGate();
-        await using var provider = BuildProvider(gate);
+        var ledger = new RecoveryLedger();
+        await using var provider = BuildProvider(gate, ledger);
         var control = provider.GetRequiredService<IEventHubControl>();
         var hub = provider.GetRequiredService<IDistributionEventHubService>();
         await control.StartAsync(Token);
@@ -138,6 +139,7 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
                 }, Options(true)).WaitUntilReadyAsync(Token);
             }
 
+            (await WaitForConsumersAsync(expected, RecoveryLimit)).Should().Be(expected);
             await await hub.SendAsync(new Uri("queue:held"), new Item("long"), Token);
             await running.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
 
@@ -153,11 +155,14 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
                 await await hub.SendAsync(new Uri("queue:" + queue), new Item("later"), Token);
             }
 
-            await TestHelpers.WaitForCondition(() => queues.All(q => handled.Contains(q + " later")), TimeSpan.FromSeconds(20));
+            await hub.PublishAsync(new RecoveryBroadcast { Id = "later" }, Token);
+            await TestHelpers.WaitForCondition(() => queues.All(q => handled.Contains(q + " later")) &&
+                ledger.Count("broadcast", "later") > 0, TimeSpan.FromSeconds(20));
             release.TrySetResult();
             await Task.Delay(TimeSpan.FromSeconds(10), Token);
             (await ConsumersAsync()).Should().Be(expected, "the end of the long run changes nothing");
             handled.Order(StringComparer.Ordinal).Should().Equal("after-1 later", "before later", "held later", "held long");
+            ledger.Count("broadcast", "later").Should().Be(1, "the exclusive queue receives it once");
             provider.GetRequiredService<WolverineMessagingHost>().ConnectionReplacements.Should().Be(1);
             gate.HostReplacementWarnings.Should().Be(1);
         }
@@ -165,6 +170,58 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
         {
             gate.Open();
             release.TrySetResult();
+            await control.StopAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    ///     A consumer on a topic exchange has an exclusive auto-delete queue, which is gone with the connection together with
+    ///     its exchange and its bindings. After a loss it has one consumer and both bindings again and receives each event once.
+    /// </summary>
+    [Fact]
+    public async Task ConnectionLost_ATopicConsumerHasItsBindingsBackAndReceivesEachEventOnce()
+    {
+        await using var provider = BuildProvider();
+        var control = provider.GetRequiredService<IEventHubControl>();
+        var hub = provider.GetRequiredService<IDistributionEventHubService>();
+        await control.StartAsync(Token);
+        var handled = new ConcurrentQueue<string>();
+        try
+        {
+            await control.RegisterRoutedEventConsumer<Item>("before", (_, _) => Task.CompletedTask, Options(true))
+                .WaitUntilReadyAsync(Token);
+            await control.RegisterRoutedEventConsumer<Item>("topic", "a.#", item =>
+            {
+                handled.Enqueue(item.Id);
+                return Task.CompletedTask;
+            }).WaitUntilReadyAsync(Token);
+            var expected = await TopicTopologyAsync();
+            expected.Should().StartWith("before=1, topic=1; ").And.Contain("(a.#)");
+
+            await LoseConnectionsAsync();
+
+            var clock = Stopwatch.StartNew();
+            var topology = await TopicTopologyAsync();
+            while (topology != expected && clock.Elapsed < RecoveryLimit)
+            {
+                await Task.Delay(500, Token);
+                topology = await TopicTopologyAsync();
+            }
+
+            topology.Should().Be(expected);
+            string[] events = ["event-1", "event-2", "event-3"];
+            foreach (var id in events)
+            {
+                await hub.SendToExchangeAsync("topic", "a.b", new Item(id), Token);
+            }
+
+            await TestHelpers.WaitForCondition(() => handled.Count >= events.Length, TimeSpan.FromSeconds(20));
+            await Task.Delay(TimeSpan.FromSeconds(10), Token);
+            handled.Order(StringComparer.Ordinal).Should().Equal(events);
+            (await TopicTopologyAsync()).Should().Be(expected, "it stays as it is");
+        }
+        finally
+        {
             await control.StopAsync(CancellationToken.None);
         }
     }
@@ -1145,6 +1202,21 @@ public sealed class QueueRecoveryTests : IAsyncLifetime
 
         TestContext.Current.TestOutputHelper?.WriteLine($"{consumers} after {clock.Elapsed.TotalSeconds:F0} s");
         return consumers;
+    }
+
+    /// <summary>The consumers of the two queues and the bindings of the topic queue as the broker lists them.</summary>
+    private async Task<string> TopicTopologyAsync()
+    {
+        var queues = await _broker.ExecAsync(["rabbitmqctl", "list_queues", "name", "consumers", "--no-table-headers"], Token);
+        var bindings = await _broker.ExecAsync(["rabbitmqctl", "list_bindings", "source_name", "destination_name",
+            "routing_key", "--no-table-headers"], Token);
+        var consumers = queues.Stdout.Split('\n').Select(l => l.Split('\t', StringSplitOptions.TrimEntries))
+            .Where(f => f.Length == 2 && (f[0] == "recovery-before" || f[0].StartsWith("recovery-topic-", StringComparison.Ordinal)))
+            .Select(f => $"{(f[0] == "recovery-before" ? "before" : "topic")}={f[1]}").Order(StringComparer.Ordinal);
+        var bound = bindings.Stdout.Split('\n').Select(l => l.Split('\t', StringSplitOptions.TrimEntries))
+            .Where(f => f.Length == 3 && f[0].Length > 0 && f[1].StartsWith("recovery-topic-", StringComparison.Ordinal))
+            .Select(f => $"{f[0]} -> {f[1]} ({f[2]})").Order(StringComparer.Ordinal);
+        return $"{string.Join(", ", consumers)}; {string.Join(", ", bound)}";
     }
 
     /// <summary>The consumers of the queues of this test as the broker counts them, the per-instance queue as "exclusive".</summary>
