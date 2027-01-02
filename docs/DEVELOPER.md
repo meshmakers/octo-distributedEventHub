@@ -275,16 +275,57 @@ whether a delivery is still between dispatcher and handler. The wait ends when t
 gives up on a broker that does not answer after 20 s; the 30 s above hold for all of it together. When the connection is
 lost or the broker does not answer in that moment, a message can still be delivered twice, as with every lost connection.
 
-**Only the hub's own stop waits for the cancel-ok** (`RabbitMqQueue.DrainWaitForPrefetch`: off in `BuildEndpoint`, on in
-`EndConsumerAsync`). After a lost connection Wolverine stops and rebuilds its listeners one after the other. On a recovered
-channel the cancel-ok reaches no consumer, so a wait for it ends only with `DrainTimeout`, which is infinite while the host
-runs: every queue behind would stay without a consumer. With the wait off, all queues have their consumer back within
-seconds, also while a handler still runs on the lost connection. A listener the hub is stopping when the connection is lost
-is disposed before the recovery (`AbandonLostChannelAsync`), so Wolverine does not rebuild it. Tests: `QueueRecoveryTests`.
+**Only the hub's own stop waits for the cancel-ok** (`RabbitMqQueue.DrainWaitForPrefetch`: on only while
+`CancelAndWaitAsync` calls `RabbitMqListener.StopAsync`, which reads it before its first await). After a lost connection
+Wolverine stops and rebuilds its listeners one after the other. On a recovered channel the cancel-ok reaches no consumer, so a
+wait for it ends only with `DrainTimeout`, which is infinite while the host runs: every queue behind would stay without a
+consumer. With the wait off, all queues have their consumer back within seconds, also while a handler still runs on the lost
+connection or a queue is stopped during the recovery. `DrainTimeout` must stay infinite: the same value limits the wait for a
+running handler (`InlineReceiver.DrainAsync`), and a stopped endpoint would close the channel under a run that takes longer.
 
-On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync` and the value `ListeningConnectionAlive` of
-its RabbitMQ health check (it tells that a stopped listener lost its connection) again. Tests: `QuickRedeployTests`; its
-sweep over all kinds of endpoints runs only on purpose (`docs/TEST-CONCEPT.md`).
+**A stop is repeated when Wolverine rebuilds the listener during it** (`EndConsumerAsync`). That happens in the recovery, and
+once more when a handler held since the loss ends: the client tells the channels behind it about the loss only then, and
+Wolverine takes that for a new failure. The rebuild closes the channel the stop waits for and consumes again on a new one.
+`WolverineListenerTracker.NextChannel` reports the new channel; the stop then waits until the listener consumes and stops it
+there.
+
+**That wait ends after 1 s** (`RebuildLimit`), or at once when the connection is lost. When the limit is reached, the stop
+sends no cancel that waits for its answer: the new channel can be open without a consumer, and the answer would never
+come. It goes on to the drain, which still waits for a running handler, and then disposes the listener. A rebuild that is
+already under way can still end after that; the consumer it brings up is cancelled (`WolverineListenerTracker.Ended`). That
+watch starts when the limit is reached, not after the drain: a handler of the queue can run since the loss for hours, and
+until it ends the old consumer would hand every message back as a copy. It looks every 200 ms, so some messages can be
+published again before the cancel; each is still handled once. The watch waits for the answer to its cancel too, until the
+listener opens another channel, loses the one it has, or for 20 s at most: what the broker had pushed before a cancel without
+an answer would stay unacknowledged until the handler ends and its channel closes.
+
+The limit does not have to be longer than a rebuild. A longer wait would not help: a listener whose rebuild fails again and
+again, and one that was asked to stop before the client told it about the loss, do not consume again on this connection,
+and both look the same from outside as a slow rebuild.
+
+A listener the hub is stopping when the connection is lost is disposed as soon as the hub sees the loss
+(`AbandonLostChannelAsync` looks once a second), normally before the recovery, so Wolverine does not rebuild it. Tests:
+`QueueRecoveryTests`.
+
+**That does not hold for a stop that begins in the last second or so before the client reconnects**, while a handler of that
+queue still runs: the connection is back before the hub looks. Wolverine then rebuilds the old listener. Until the handler
+ends, it hands every message of the queue back as a copy, again and again. Measured with a stop 0.1 to 0.9 s before the
+reconnect: 4 of 4 runs, about 90,000 publications for about 170 messages. No message was missing; one was handled twice.
+
+What remains: when Wolverine rebuilds a listener in exactly the microseconds in which the hub calls its `StopAsync`, it reads
+the switch as on and can still wait without a limit. Then the queues behind have no consumer until the next
+lost connection or restart. The public API of Wolverine 7.4.2 offers no switch per listener. Read in the code, never seen.
+
+What also remains: **a rebuild closes the channel under a handler that still runs, and its message is handled again**, with
+and without a stop. Wolverine pauses before the rebuild when a channel fails again within 30 s: 1 s the second time, 2 s the
+third time. A stop keeps the channel only when it reaches `RebuildLimit` before that pause is over, as after the third
+failure. With a pause of 1 s the message was handled twice in every measured run. When the queue was registered again
+in that moment, the new registration was ready 10 s late in 1 of 12 runs; it came up by itself, without a lost message.
+
+On an upgrade of Wolverine check `InlineReceiver`, `RabbitMqListener.StopAsync`, the text of the log entry "Opened a new
+channel" (`WolverineListenerTracker`) and the value `ListeningConnectionAlive` of its RabbitMQ health check (it tells that a
+stopped listener lost its connection, and that the connection stays dead) again. Tests: `QuickRedeployTests`; its sweep over all kinds of endpoints runs only on
+purpose (`docs/TEST-CONCEPT.md`).
 
 ### 3. Command Client (Request/Response)
 
@@ -1029,11 +1070,58 @@ mapper as well.
 Tests: `EventPersistenceTests` (the mark of every way to send, read from the queue) and `EventBrokerRestartTests` (the
 broker restarts while events wait; none is lost).
 
+### Who restores what after a lost connection
+
+The event host has one connection for all its listeners. After a loss three parts work one after the other:
+
+| Part | Restores |
+|---|---|
+| RabbitMQ client | only the connection, 5 s after the loss and then every 5 s (`TopologyRecoveryEnabled = false` in `WolverineMessagingHost`) |
+| Wolverine | the listeners: a new channel and a new consumer for each, one after the other |
+| Supervisor | the queues that went away with the connection (next section), and the whole event host when the connection stays dead |
+
+The client must not restore queues and consumers as well. With its topology recovery on, every queue first gets its old
+consumer back, which takes a message Wolverine then hands back while it closes that channel; the broker can answer that
+with the end of the new connection. And a lost exclusive queue makes the recovery fail, whose abort waits without a limit for
+handlers that still run on the old connection, so no queue has a consumer until they end.
+
+**A dead connection is replaced** (`LostConnectionWatch`). The client starts a recovery only when none is running, and its
+recovery ends only after Wolverine has rebuilt all listeners. When the connection is lost again before that, nobody recovers
+it: every event queue of the process stays without a consumer. The supervisor sees it as
+`ListeningConnectionAlive = false` in Wolverine's public health check while its own probe reaches the broker. After 3 such
+rounds in a row, and 15 s at the least, it logs the warning `Replacing the event host, because its listening connection has
+been dead ...`, ends the host and starts a new one with all endpoints in the same round.
+
+- **Why 15 s:** a normal recovery takes 5 to 6 s, one whose first attempt failed 10 to 12 s. At the default round pause the
+  host is replaced 15 to 20 s after the loss.
+- **A slow rebuild does not count.** The connection is reported as alive before the rebuild starts, and the supervisor does
+  not look at the listeners here.
+- **An unstable broker** causes at most one replacement per minute; the pause doubles up to 5 minutes while the connection
+  keeps dying, and starts over when a replacement held for 5 minutes. A round that does not reach the broker starts the
+  count again.
+- **Running handlers are not cancelled.** They cannot acknowledge any more, so the broker delivers their messages again, as
+  after every lost connection. The end of the old host waits up to 20 s for them (5 s for the endpoints, 15 s for the
+  host), then the new one starts beside them.
+
+What remains: when the connection is lost in the few milliseconds after the client reconnected and before it tells Wolverine,
+the health check says "alive" for a dead connection, and the supervisor does not see it. The state of the listeners cannot
+replace that signal: Wolverine can report a listener as not connected for good although it consumes.
+
+Tests: `QueueRecoveryTests` (`ConnectionLostAgainDuringItsRecovery_…`, `RebuildAfterALossIsOnlySlow_…`,
+`ConnectionLostDuringTwoLongRunsBesideAnExclusiveQueue_…`), `LostConnectionWatchTests`.
+
 ### Event queues that go away while the broker runs
 
-A queue that goes away with its connection (exclusive, auto-delete or not durable) is not declared again by Wolverine
-when its listening connection is lost and recovered, or when the queue is deleted at the broker. The supervisor of the
-event host finds such queues and restarts their endpoint, which declares queue and bindings again.
+Wolverine alone does not bring back a queue that goes away with its connection (exclusive, auto-delete or not durable) when
+its listening connection is lost and recovered, or when the queue is deleted at the broker. The supervisor of the
+event host finds such queues and restarts their endpoint, which declares queue and bindings again. An exclusive queue can be
+declared only on the listening connection, so its restart waits until that is back.
+
+An exclusive auto-delete queue (a consumer on a topic exchange) is a special case: after a lost connection Wolverine does
+declare the queue again, but the bind that follows fails with 404, because the queue's own exchange is gone as well. The
+channel closes, nothing consumes, and every further attempt ends the same way. The supervisor then declares exchange, queue
+and bindings again; queue and consumer were back about 11 s after the loss. Events published until then are lost for this
+queue. Test: `QueueRecoveryTests.ConnectionLost_ATopicConsumerHasItsBindingsBackAndReceivesEachEventOnce`.
 
 | Queue | Found by | Why |
 |---|---|---|
@@ -1043,9 +1131,8 @@ event host finds such queues and restarts their endpoint, which declares queue a
 A listener whose exclusive queue is gone cannot consume again: after the broker's consumer cancel (`basic.cancel`, the
 queue was deleted) or a reconnect, Wolverine keeps rebuilding its channel, and its `ConnectionState` stays off
 `Connected` until it consumes. Two rounds keep a rebuild that succeeds within one round from causing a restart; a
-listener that reports no state (`Unknown`) is left alone. The exclusive queues stay exclusive: a non-exclusive service
-queue let the client's automatic recovery attach its old consumers next to the new one (3 consumers after a lost
-connection).
+listener that reports no state (`Unknown`) is left alone. The exclusive queues stay exclusive: they belong
+to one process and go with its connection.
 
 When the state of the listeners cannot be read in a round (the read throws), that round falls back to a
 passive declare of the exclusive queues from the probe connection. A RESOURCE_LOCKED answer means the queue is there; a
@@ -1086,7 +1173,8 @@ handler may take a message.
 **On an upgrade of Wolverine** check this against its source. Read in WolverineFx.RabbitMQ **7.4.2**: `RabbitMqChannelAgent`
 (category `Wolverine.RabbitMQ.Internal.RabbitMqListener`) logs `Opened a new channel for Wolverine endpoint {Endpoint}` or
 `Error trying to start a new Rabbit MQ channel for {Endpoint}` with the listener itself as `Endpoint`. Text and name do not
-matter, only that the listener is a value of an entry of a `Wolverine.RabbitMQ` category. If Wolverine disposes the listener
+matter for this, only that the listener is a value of an entry of a `Wolverine.RabbitMQ` category (`NextChannel` needs the
+beginning of the first text). If Wolverine disposes the listener
 of a failed start by itself, the class can go. `FailedStartTests` fails when neither holds.
 
 When the listener of a failed start is not found, the host logs a warning (`The listener of the failed start of {Queue} was

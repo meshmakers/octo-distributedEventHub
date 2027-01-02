@@ -119,6 +119,104 @@ public class WolverineListenerTrackerTests
         await listener.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
+    /// <summary>
+    ///     The listener is rebuilt once more while the watch waits for the answer to its cancel, which does not come any
+    ///     more: the watch cancels again on the new channel. A watch of another queue does not wait for it.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ListenerRebuiltWhileTheWatchWaitsForTheAnswer_IsCancelledAgain(bool newChannel)
+    {
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { }));
+        var listener = new FakeListener(Queue) { ConnectionState = TransportConnectionState.Connected };
+        var cancels = 0;
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tracker.Ended(listener, () =>
+        {
+            if (Interlocked.Increment(ref cancels) == 1)
+            {
+                first.TrySetResult();
+                return new TaskCompletionSource().Task;
+            }
+
+            second.TrySetResult();
+            return Task.CompletedTask;
+        });
+        // The listener is disposed after that; the cancel of the first call stays.
+        tracker.Ended(listener);
+        await first.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        var other = new FakeListener(new Uri("rabbitmq://queue/b")) { ConnectionState = TransportConnectionState.Connected };
+        tracker.Ended(other);
+        await other.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await Task.Delay(500, TestContext.Current.CancellationToken);
+        cancels.Should().Be(1, "the watch still waits for the answer");
+
+        if (newChannel)
+        {
+            Open(tracker, listener);
+        }
+        else
+        {
+            listener.ConnectionState = TransportConnectionState.Disconnected;
+            await Task.Delay(1000, TestContext.Current.CancellationToken);
+            cancels.Should().Be(1, "it does not consume");
+            listener.ConnectionState = TransportConnectionState.Connected;
+        }
+
+        await second.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await Task.Delay(1000, TestContext.Current.CancellationToken);
+        cancels.Should().Be(2, "the second one was answered");
+    }
+
+    /// <summary>The broker never answers: the watch ends its wait, and the next channel of the listener is still noticed.</summary>
+    [Fact]
+    public async Task CancelWithoutAnAnswer_TheWatchWaitsNotLongerThanItsLimit()
+    {
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { }))
+        {
+            WatchTime = TimeSpan.FromSeconds(1), CancelLimit = TimeSpan.FromSeconds(1)
+        };
+        var listener = new FakeListener(Queue) { ConnectionState = TransportConnectionState.Connected };
+        var cancels = 0;
+        tracker.Ended(listener, () =>
+        {
+            Interlocked.Increment(ref cancels);
+            return new TaskCompletionSource().Task;
+        });
+        await Task.Delay(3000, TestContext.Current.CancellationToken);
+        cancels.Should().Be(1, "the broker got the cancel");
+
+        Open(tracker, listener);
+
+        await Task.Delay(1000, TestContext.Current.CancellationToken);
+        cancels.Should().Be(2, "the listener consumes on a new channel");
+    }
+
+    /// <summary>A stop waits for it: only a channel this listener opens from now on ends the wait, and only one wait.</summary>
+    [Fact]
+    public void NextChannel_EndsWithTheNextChannelOfThisListenerOnly()
+    {
+        var tracker = new WolverineListenerTracker(LoggerFactory.Create(_ => { }));
+        var listener = new FakeListener(Queue);
+        Open(tracker, listener);
+        var next = tracker.NextChannel(listener);
+
+        Open(tracker, new FakeListener(Queue));
+        tracker.CreateLogger(Category).LogError("Error trying to start a new Rabbit MQ channel for {Endpoint}", listener);
+        next.IsCompleted.Should().BeFalse("another listener, and a channel that did not open");
+        // Also an information with the listener as a value, but written after the rebuild, without a new channel.
+        tracker.CreateLogger(Category)
+            .LogInformation("Rebuilt Rabbit MQ {Role} agent {Agent} after a failed connection recovery", "Listening", listener);
+        next.IsCompleted.Should().BeFalse("the entry after a rebuild does not open a channel");
+
+        Open(tracker, listener);
+        next.IsCompleted.Should().BeTrue();
+        tracker.NextChannel(listener).IsCompleted.Should().BeFalse("it waits for the one after that");
+    }
+
     private static void Open(WolverineListenerTracker tracker, FakeListener listener, string category = Category) =>
         tracker.CreateLogger(category).LogInformation("Opened a new channel for Wolverine endpoint {Endpoint}", listener);
 

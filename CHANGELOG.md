@@ -138,9 +138,32 @@ until a release assigns the version.
   seconds, also while a handler of another queue still runs. Since AB#11876 the rebuild of the first listener waited
   without a limit for a confirmation that never came, so the event queues could stay without a consumer until the process
   restarted. The hub now waits for that confirmation only when it stops an endpoint itself (`QueueRecoveryTests`).
+- **AB#11921** — An endpoint that is stopped or registered again while Wolverine rebuilds its listener after a lost connection
+  ends with its stop. Before, in a rare moment, the next registration was ready only after 30 s and the old consumer stayed
+  beside it, the stop of the hub took 30 s longer, or the queues behind the stopped one stayed without a consumer. The hub
+  now stops a listener again when it was rebuilt during the stop, and its wait for the broker's confirmation no longer
+  reaches the rebuild of other listeners. A rebuild that takes longer than 1 s is not waited for: the listener is disposed,
+  and a consumer the rebuild still brings up is cancelled, also while a handler of the queue still runs (`QueueRecoveryTests`).
+- **AB#11926** — A process no longer stays without its event connection when that connection is lost again while it is still
+  being recovered. Before, no event queue of the process had a consumer until a restart. The RabbitMQ client now restores
+  only the connection and Wolverine alone the consumers, so the recovery no longer causes such a second loss itself. When the
+  connection stays dead for 15 to 20 s although the broker can be reached, the hub logs a warning and replaces its event host
+  (`QueueRecoveryTests`, `LostConnectionWatchTests`).
+- **AB#11923** — After a lost connection every event queue of a process with an exclusive per-instance queue (broadcasts) has
+  its consumer back within 30 s, also while handlers of several other queues still run. Before, none had one until those
+  handlers ended (`QueueRecoveryTests`).
 
 ### Known limitations
 
+- When Wolverine rebuilds a listener after a lost connection in exactly the microseconds in which the hub stops that
+  listener, the queues behind it can still stay without a consumer until the next lost connection or restart. Read in the
+  code, never seen; `docs/DEVELOPER.md` names the reason.
+- When Wolverine rebuilds a listener while a handler of it runs, the channel closes under the handler and its message is
+  handled again, also without a stop. It happens when a handler of another queue, held since a lost connection, ends
+  (AB#11921). When the queue is registered again in that moment, the new registration can be ready about 10 s late.
+- When the event connection is lost again within a few milliseconds after the client reconnected, before Wolverine knows
+  about the reconnect, the hub does not see that it is dead, and the event queues stay without a consumer until a restart
+  (AB#11926). Read in the code, never seen.
 - Commands run on the hub's own AMQP code, not on Wolverine; a Wolverine upgrade does not reach them.
 - One-off, pause and resume scheduling commands of MassTransit.Hangfire are not handled by the new scheduler; a message of
   such a type ends in `{queue}_skipped`.
